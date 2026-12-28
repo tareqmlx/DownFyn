@@ -1,0 +1,5 @@
+Package {
+    name: "contract"
+    caps: []
+    deps: [Dep { name: "domain", caps: [] }, Dep { name: "ports", caps: [] }]
+}

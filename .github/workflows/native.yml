@@ -1,0 +1,83 @@
+name: Native proofs
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Collect tested proof archives and corresponding sources in a draft prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 pkg-config libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1
+          chmod +x tools/wgpu-cc
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
+        with:
+          msystem: UCRT64
+          install: make patch perl tar xz gzip diffutils mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+      - run: python tools/build.py fetch
+      - if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash engine/build.sh
+      - if: runner.os != 'Windows'
+        run: bash engine/build.sh
+      - run: python tools/build.py compile
+      - run: python tools/build.py package
+      - run: python -u ".local/Downfyn Proof 測試/proof.py" test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: proof-${{ matrix.os }}
+          path: .local/artifacts/*
+          if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: logs-${{ matrix.os }}
+          path: .local/build/engine.*/*.log
+          if-no-files-found: warn
+
+  draft:
+    if: github.event_name == 'workflow_dispatch' && inputs.draft && github.ref == 'refs/heads/main'
+    needs: native
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: proof-*
+          merge-multiple: true
+          path: assets
+      - name: Create draft with corresponding source and notices
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check *.sha256
+          gh release create "proof-$GITHUB_RUN_ID" --target "$GITHUB_SHA" --draft --prerelease \
+            --title "Downfyn native proof" \
+            --notes "Fixture-only feasibility build. Requires Python 3.13+. See NOTICE.md in the archive. Desktop qualification and redistribution checks remain pending." \
+            downfyn-proof-* downfyn-helper-source-* *.sha256

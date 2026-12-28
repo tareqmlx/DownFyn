@@ -1,0 +1,23 @@
+name: DownfynAutomation
+options:
+  deploymentTarget:
+    macOS: "15.0"
+targets:
+  DownfynUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [WindowTests.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.downfyn.proof.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+schemes:
+  DownfynUI:
+    build:
+      targets:
+        DownfynUITests: [test]
+    test:
+      targets: [DownfynUITests]

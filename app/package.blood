@@ -1,0 +1,10 @@
+Package {
+    name: "downfyn"
+    entry: "downfyn.main"
+    caps: [.Stdio, .Scheduler, .Clock, .Env]
+    deps: [
+        Dep { name: "bridge", caps: [.Stdio] }
+        Dep { name: "ui", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, caps: [], allow_ffi: true }
+    ]
+}

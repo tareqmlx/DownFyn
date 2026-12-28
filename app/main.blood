@@ -1,0 +1,173 @@
+namespace downfyn
+
+@derive(Copy, Eq) enum Window { Main }
+enum Msg { Tick, Action, Stall, Kill, Edit(str), Quit }
+@derive(Copy, Eq) enum Stage { Ready, Running, Paused, Verified, Failed }
+struct State {
+    stage: Stage = .Ready
+    progress: u8 = 0
+    pending: bool = false
+    polling: bool = false
+    queued: u8 = 0
+    stalled: bool = false
+    note: str = ""
+    ticks: u64 = 0
+    automated: bool = false
+    step: u8 = 0
+}
+
+fn shell(_s: State, mut sh: ui.app.Shell<Window, Msg>) {
+    sh.window(.Main, "Downfyn", 480.0, 356.0)
+    sh.every("poll", std.time.millis(150), .Tick)
+}
+
+fn draw(_win: Window, s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(26.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(theme.muted) })
+    let card = v.style(ui.Style {
+        bg: .Some(theme.surface), radius: 12.0, pad: ui.Insets.all(18.0)
+        border_w: 1.0, border: .Some(theme.border)
+    })
+    let status = match s.stage {
+        .Ready => "Ready to download"
+        .Running => if s.stalled { "Server stalled" } else { "Downloading" }
+        .Paused => "Paused"
+        .Verified => "Verified against fixture"
+        .Failed => "Transfer lost. Retry starts a fresh copy."
+    }
+    let action = match s.stage {
+        .Ready => "Add download"
+        .Running => "Pause"
+        .Paused => "Resume"
+        .Failed => "Retry"
+        .Verified => "Download again"
+    }
+    v.scroll("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Quit)
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            v.text("title", "Downfyn", title)
+            v.space()
+            v.text("mode", "Local HTTPS test", muted)
+        }
+        v.col("transfer", ui.Box { gap: 14.0, style: card }) { mut v =>
+            v.row("file", ui.Box {}) { mut v =>
+                v.text("name", "fixture.bin", ui.StyleId.none())
+                v.space()
+                v.text("size", "2 MiB", muted)
+            }
+            ui.kit.progress_bar(mut v, "progress", s.progress.to_f32() / 100.0, 0.0, .Dark)
+            v.row("status", ui.Box {}) { mut v =>
+                v.text("text", status, muted)
+                v.space()
+                v.text("percent", "${s.progress}%", muted)
+            }
+        }
+        v.row("controls", ui.Box { gap: 10.0 }) { mut v =>
+            let busy = s.pending && !s.polling || s.queued != 0
+            ui.kit.button(mut v, "action", action, ui.kit.ButtonStyle { kind: .Primary, disabled: busy }, .Dark, .Action)
+            let disabled = s.stage != .Running || busy
+            let stall = if s.stalled { "Release" } else { "Stall" }
+            ui.kit.button(mut v, "stall", stall, ui.kit.ButtonStyle { disabled }, .Dark, .Stall)
+            ui.kit.button(mut v, "kill", "Stop helper", ui.kit.ButtonStyle { disabled }, .Dark, .Kill)
+        }
+        v.field("note", "Paste a test note", s.note, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: card }, |move text| .Edit(move text))
+        v.text("hint", "Notes stay in this window. Escape closes the test.", muted)
+    }
+}
+
+// Each request has exactly one response. During a stall the UI still runs
+// independently and never waits for a worker, process, or network operation.
+fn worker(requests: std.sync.Channel<u8>, events: std.sync.Channel<u8>) needs { std.sys.Stdio } {
+    loop {
+        let request = requests.recv() ?? break
+        let event = bridge.exchange(request)
+        if events.send(event) is .Err(_) { break }
+    }
+}
+
+fn update(mut s: State, move message: Msg, mut cmds: ui.Cmds<Msg>, requests: std.sync.Channel<u8>, events: std.sync.Channel<u8>) {
+    let op: u8 = 0
+    match move message {
+        .Edit(text) => { s.note = move text; return }
+        .Quit => { cmds.quit(); return }
+        .Action => op = match s.stage { .Running => 3, .Paused => 4, _ => 9 }
+        .Kill if s.stage == .Running => op = 10
+        .Stall if s.stage == .Running => op = 11
+        .Tick => {
+            s.ticks += 1
+            if events.try_recv() is .Ok(value) {
+                s.pending = false
+                s.polling = false
+                if value < 100 { op = s.queued }
+                s.queued = 0
+                match value {
+                    100 => { s.progress = 100; s.stage = .Verified; s.stalled = false }
+                    101 => s.stage = .Paused
+                    110 => s.stalled = true
+                    111 => s.stalled = false
+                    _ if value < 100 => { s.progress = value; s.stage = .Running }
+                    _ => { s.stage = .Failed; s.stalled = false }
+                }
+            }
+            if s.pending { return }
+            if s.automated {
+                match s.step {
+                    0 => op = 9
+                    1 if s.progress > 0 => op = 11
+                    2 if s.stalled && s.ticks % 6 == 0 => op = 11
+                    3 if !s.stalled => op = 3
+                    4 if s.stage == .Paused => op = 4
+                    5 if s.stage == .Running => op = 10
+                    6 if s.stage == .Failed => op = 9
+                    7 if s.progress >= 5 => op = 3
+                    8 if s.stage == .Paused => op = 4
+                    9 if s.stage == .Verified => { cmds.quit(); return }
+                    _ => {}
+                }
+                if op != 0 { s.step += 1 }
+            }
+            if op == 0 && s.stage == .Running && !s.stalled && s.ticks % 2 == 0 { op = 2 }
+        }
+        _ => return
+    }
+    // Preserve a click during a background poll. If the snapshot is terminal,
+    // the queued action is no longer applicable.
+    if s.polling && s.queued == 0 { s.queued = op; return }
+    if op != 0 && !s.pending && requests.try_send(op) is .Ok(_) {
+        s.pending = true
+        s.polling = op == 2
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let s = State { automated: std.sys.Env.arg(0) == .Some("--smoke") }
+    let requests = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move requests)
+    let events = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move events)
+    provide { std.tasks.PoolTasks, ui.WindowHost } {
+        scope {
+            let task = fork { worker(requests, events) }
+            let runner = ui.app.Runner.open<Window, Msg>()
+            defer runner.close()
+            let recorded = false
+            while runner.next(mut s, shell, draw, { mut state, move msg, mut cmds =>
+                update(mut state, move msg, mut cmds, requests, events)
+            }) {
+                if !recorded && s.automated {
+                    if runner.window(.Main) is .Some(info) {
+                        std.sys.Stdio.eprintln("Window ${info.w} x ${info.h}, scale ${info.scale}")
+                        recorded = true
+                    }
+                }
+            }
+            requests.close()
+            events.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    if s.ticks == 0 || (s.automated && s.stage != .Verified) { return 2 }
+    0
+}

@@ -1,0 +1,21 @@
+namespace ports
+
+// One bound engine per profile. The worker prepares the attempt (including the
+// private source and staging path) before it sends AddPaused for that identity.
+pub service Engine {
+    fn execute(request: domain.Request) -> Result<domain.Success, domain.Failure>
+}
+
+pub service Storage {
+    fn save(job: domain.Job) fails { domain.Failure }
+    fn load(id: u64) -> Option<domain.Job> fails { domain.Failure }
+}
+pub service Time { fn monotonic_ms() -> u64 }
+pub service Files {
+    fn stage(attempt: domain.Attempt, folder: str) -> str fails { domain.Failure }
+    fn publish(attempt: domain.Attempt, name: str) -> str fails { domain.Failure }
+}
+pub service Desktop {
+    fn pick_folder() -> Option<str> fails { domain.Failure }
+    fn reveal(path: str) fails { domain.Failure }
+}

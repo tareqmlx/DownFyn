@@ -1,0 +1,19 @@
+namespace sim
+
+pub layer Local: ports.Engine, contract.Fixture {
+    let engine: std.sync.Mutex<Engine> = std.sync.Mutex.new<Engine>(Engine {})
+
+    fn execute(request: domain.Request) -> Result<domain.Success, domain.Failure> {
+        engine.with { mut e => e.execute(request) }
+    }
+    fn restart() -> bool {
+        engine.with { mut e => e = Engine {} }
+        true
+    }
+    fn finish() -> bool {
+        engine.with { mut e =>
+            if e.current != .Some(.Active) { false }
+            else { e.current = .Some(.Complete); true }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+--- a/src/Request.cc
++++ b/src/Request.cc
+@@ -143,6 +143,15 @@
+       redirectedUri = uri::joinUri(currentUri_, uri);
+     }
+   }
++  // Downfyn 2026-12-28: inspect the resolved target before mutating the current request
++  // or scheduling a connection. Check the *current* scheme on every hop.
++  uri::UriStruct target;
++  if (!uri::parse(target, redirectedUri) ||
++      (target.protocol != "http" && target.protocol != "https") ||
++      (getProtocol() == "https" && target.protocol != "https") ||
++      !target.username.empty() || target.hasPassword) {
++    return false;
++  }
+   return parseUri(redirectedUri);
+ }
+ 

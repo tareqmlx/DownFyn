@@ -1,0 +1,33 @@
+Window 480.0 x 356.0, scale 2.0
+  command 9 response 0
+  command 11 response 110
+  command 11 response 111
+  command 3 response 101
+  command 4 response 7
+  command 10 response 104
+  command 9 response 0
+  command 3 response 101
+  command 4 response 10
+PASS smoke
+PASS no-replace publication 91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938
+PASS owned helper reaped
+
+    t =     3.13s Click "Add download" Button
+  command 9 response 0
+    t =     4.67s Click "Stall" Button
+  command 11 response 110
+    t =     7.76s Type 'still responsive' into "Paste a test note" TextField
+    t =     8.11s Click "Stop helper" Button
+  command 10 response 104
+    t =     9.69s Click "Retry" Button
+  command 9 response 0
+    t =    11.24s Click "Pause" Button
+  command 3 response 101
+    t =    12.80s Click "Resume" Button
+  command 4 response 25
+    t =    18.34s Type '⎋' key (XCUIKeyboardKeyEscape) with no modifiers
+PASS uitest
+PASS no-replace publication 91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938
+Test Case '-[DownfynUITests.WindowTests testDownload]' passed (18.842 seconds).
+** TEST EXECUTE SUCCEEDED **
+PASS owned helper reaped

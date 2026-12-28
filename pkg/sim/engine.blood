@@ -1,0 +1,26 @@
+namespace sim
+
+@derive(Copy) pub struct Engine {
+    current: Option<domain.Observed> = .None
+    stopped: bool = false
+    adds: u64 = 0
+}
+
+pub fn Engine.execute(mut engine: Engine, request: domain.Request) -> Result<domain.Success, domain.Failure> {
+    if engine.stopped { return .Err(.Closed) }
+    match request.command {
+        .Shutdown => { engine.stopped = true; return .Ok(.Stopped) }
+        .AddPaused => {
+            if engine.current is .Some(_) { return .Err(.Conflict) }
+            engine.adds += 1
+            engine.current = .Some(.Paused)
+        }
+        .Resume if engine.current == .Some(.Paused) => engine.current = .Some(.Active)
+        .Pause if engine.current == .Some(.Active) => engine.current = .Some(.Paused)
+        .Cancel if engine.current != .Some(.Complete) => engine.current = .Some(.Removed)
+        .Cancel | .Observe | .Move(_) => {}
+        _ => return .Err(.InvalidState)
+    }
+    let .Some(status) = engine.current else { return .Err(.Missing) }
+    .Ok(.Snapshot(domain.Snapshot { status }))
+}

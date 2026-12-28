@@ -1,0 +1,50 @@
+namespace downfyn
+
+priv fn render(s: State, mut view: ui.View<Msg>) { draw(.Main, s, mut view) }
+
+priv fn input(mut scene: ui.Scene<Msg>, mut s: State, mut host: ui.Window,
+              move event: ui.Input, commands: std.sync.Channel<u8>, replies: std.sync.Channel<u8>) {
+    scene.input_with(mut s, event, render, { mut state, move msg, move cmds =>
+        update(mut state, move msg, mut cmds, commands, replies)
+        move cmds
+    })
+    let _ = scene.step_with(s, mut host, ui.OutlineText { advance: 7.0 }, render)
+}
+
+test "rendered controls dispatch without blocking and the field accepts paste while stalled" {
+    let s = State {}
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(64, 480.0, 356.0)
+    scene.prefer(.Instant)
+    let commands = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move commands)
+    let replies = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move replies)
+    let _ = scene.step_with(s, mut host, ui.OutlineText { advance: 7.0 }, render)
+    let root = ui.key("root")
+    let controls = root.child("controls")
+    let .Some(button) = scene.rect_of(controls.child("action")) else { assert false; return }
+    let x = button.x + button.w / 2.0
+    let y = button.y + button.h / 2.0
+    input(mut scene, mut s, mut host, .Down { x, y }, commands, replies)
+    input(mut scene, mut s, mut host, .Up { x, y }, commands, replies)
+    assert commands.try_recv() is .Ok(9)
+    assert s.pending
+    assert replies.try_send(12) is .Ok(_)
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, .Tick, mut cmds, commands, replies)
+    assert s.stage == .Running && s.progress == 12
+    scene.invalidate()
+    let _ = scene.step_with(s, mut host, ui.OutlineText { advance: 7.0 }, render)
+    input(mut scene, mut s, mut host, .Activate(controls.child("stall")), commands, replies)
+    assert commands.try_recv() is .Ok(11)
+    scene.clipboard = "Test • বাংলা"
+    input(mut scene, mut s, mut host, .Focus(root.child("note")), commands, replies)
+    input(mut scene, mut s, mut host, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { cmd: true } }, commands, replies)
+    assert s.note == "Test • বাংলা"
+    assert s.pending
+    input(mut scene, mut s, mut host, .Resize { width: 400.0, height: 160.0 }, commands, replies)
+    input(mut scene, mut s, mut host, .Wheel { x: 50.0, y: 85.0, dy: 100.0 }, commands, replies)
+    assert scene.scroll_of(root) > 0.0
+    assert host.core.gpu.error is .None
+}

@@ -1,0 +1,27 @@
+namespace domain
+
+// Only the public label and (when explicitly requested) the original URL
+// cross into history. The label deliberately excludes even the hostname.
+@derive(Eq) pub struct HistorySource { label: str, original: Option<str> }
+
+pub fn source(raw: str, remember: bool) -> Result<HistorySource, Failure> {
+    let secure = raw.starts_with("https://")
+    if !secure && !raw.starts_with("http://") { return .Err(.InvalidInput) }
+    let start = if secure { 8u64 } else { 7u64 }
+    let authority = true
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32 || b == 127 || b == 92 { return .Err(.InvalidInput) }
+        if b == 47 || b == 63 || b == 35 {
+            if i == start { return .Err(.InvalidInput) }
+            authority = false
+        }
+        if authority && b == 64 { return .Err(.InvalidInput) }
+    }
+    let parsed = std.url.parse(raw) ?? return .Err(.InvalidInput)
+    if parsed.host.len() == 0 || parsed.userinfo.len() != 0 { return .Err(.InvalidInput) }
+    .Ok(HistorySource {
+        label: if secure { "HTTPS download" } else { "HTTP download" }
+        original: if remember { .Some(raw.clone()) } else { .None }
+    })
+}

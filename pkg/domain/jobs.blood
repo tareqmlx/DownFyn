@@ -1,0 +1,121 @@
+namespace domain
+
+@derive(Copy, Eq) pub enum Observed { Waiting, Active, Paused, Complete, Error, Removed }
+@derive(Copy, Eq) pub enum Phase {
+    Draft, Submitting, Queued, Running, Paused, Reconnecting, Finalizing,
+    Completed, Failed, Cancelled, NeedsSource, Conflict, Stopping, Stopped
+}
+@derive(Copy, Eq) pub enum Action {
+    Add, Pause, Resume, Cancel, Reorder, Retry, SupplySource, ChooseName, Reveal, Quit
+}
+@derive(Copy, Eq) pub enum Command { AddPaused, Observe, Pause, Resume, Cancel, Move(u64), Shutdown }
+@derive(Copy, Eq) pub enum Failure {
+    InvalidInput, InvalidState, Busy, Offline, Unauthorized, Timeout, Incompatible,
+    Missing, StaleSession, Conflict, Disk, Protocol, Closed
+}
+
+// IDs are opaque. Never parse a GID as a number or use it as a row key.
+@derive(Eq) pub struct Attempt { job: u64, session: str, gid: str }
+pub struct Request { attempt: Attempt, serial: u64, command: Command }
+@derive(Copy, Eq) pub struct Snapshot {
+    status: Observed
+    bytes: u64 = 0
+    total: Option<u64> = .None
+    speed: u64 = 0
+}
+@derive(Copy, Eq) pub enum Success { Snapshot(Snapshot), Stopped }
+pub struct Reply { attempt: Attempt, serial: u64, result: Result<Success, Failure> }
+pub struct Job {
+    attempt: Attempt
+    phase: Phase = .Draft
+    observed: Option<Snapshot> = .None
+    pending: Option<Command> = .None
+    issued: u64 = 0
+    accepted: u64 = 0
+    failure: Option<Failure> = .None
+}
+
+pub fn valid_gid(gid: str) -> bool {
+    if gid.len() != 16 || gid == "0000000000000000" { return false }
+    for i in 0..16u64 {
+        let b = gid.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102 || b >= 65 && b <= 70) { return false }
+    }
+    true
+}
+
+pub fn allows(phase: Phase, action: Action) -> bool {
+    if action == .Quit { return !(phase is .Stopped | .Stopping) }
+    match phase {
+        .Draft => action == .Add
+        .Queued => action is .Reorder | .Pause | .Cancel
+        .Running => action is .Pause | .Cancel
+        .Paused => action is .Resume | .Cancel
+        .Failed => action == .Retry
+        .NeedsSource => action is .SupplySource | .Cancel
+        .Conflict => action == .ChooseName
+        .Completed => action == .Reveal
+        .Cancelled | .Submitting | .Reconnecting | .Finalizing | .Stopping | .Stopped => false
+    }
+}
+
+pub fn Job.issue(mut job: Job, command: Command) -> Result<Request, Failure> {
+    if job.phase is .Stopped | .Stopping { return .Err(.Closed) }
+    if job.attempt.job == 0 || job.attempt.session.len() == 0 || !valid_gid(job.attempt.gid) {
+        return .Err(.InvalidInput)
+    }
+    if command != .Shutdown && command != .Observe && job.pending is .Some(_) { return .Err(.Busy) }
+    let valid = match command {
+        .AddPaused => allows(job.phase, .Add)
+        .Resume => allows(job.phase, .Resume)
+        .Pause => allows(job.phase, .Pause)
+        .Cancel => allows(job.phase, .Cancel)
+        .Move(_) => allows(job.phase, .Reorder)
+        .Observe => job.phase is .Submitting | .Reconnecting | .Queued | .Running | .Paused
+        .Shutdown => true
+    }
+    if !valid { return .Err(.InvalidState) }
+    if command == .AddPaused { job.phase = .Submitting }
+    if command == .Shutdown { job.phase = .Stopping }
+    job.issued += 1
+    job.pending = .Some(command)
+    .Ok(Request { attempt: job.attempt.clone(), serial: job.issued, command })
+}
+
+// One outstanding operation. An explicit reconciliation supersedes a lost reply.
+// The live adapter returns a confirmed snapshot, never a bare mutation ACK.
+pub fn Job.accept(mut job: Job, reply: Reply) -> bool {
+    if job.attempt != reply.attempt || job.issued != reply.serial ||
+       job.accepted >= reply.serial || job.pending is .None { return false }
+    let stopping = job.phase == .Stopping
+    match reply.result {
+        .Ok(.Snapshot(s)) => {
+            if stopping { return false }
+            if s.total is .Some(total) { if s.bytes > total { return false } }
+            job.observed = .Some(s)
+            job.phase = match s.status {
+                .Active => .Running
+                .Waiting => .Queued
+                .Paused => .Paused
+                .Complete => .Finalizing
+                .Removed => .Cancelled
+                .Error => .Failed
+            }
+            job.failure = .None
+        }
+        .Ok(.Stopped) => {
+            if !stopping { return false }
+            job.phase = .Stopped
+        }
+        .Err(e) => {
+            job.failure = .Some(e)
+            job.phase = if stopping { .Stopping }
+                else if e is .Timeout | .Offline | .StaleSession { .Reconnecting }
+                else if e == .Conflict { .Conflict }
+                else { .Failed }
+        }
+    }
+    job.pending = .None
+    job.accepted = reply.serial
+    true
+}

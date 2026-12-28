@@ -1,0 +1,29 @@
+PASS Blood SQLite FULL sync, reopen, two interrupted writes and recovery
+PASS IPv4 ownership, authenticated handshake, missing and incorrect tokens
+PASS complete http/relative -> http/file
+PASS complete https/same -> https/file
+PASS complete http/upgrade -> https/same -> https/file
+PASS error https/downgrade
+PASS error http/chain -> https/downgrade
+PASS error http/chain-ftp -> https/ftp
+PASS error https/credentials
+PASS complete https/unknown
+PASS complete https/no-range
+PASS complete https/empty
+PASS error https/interrupt
+PASS unrelated certificate rejected before HTTP
+  command 1 response 101
+  command 7 response 107
+  command 1 response 101
+  command 4 response 0
+  command 8 response 100
+  command 5 response 100
+  command 7 response 107
+  command 1 response 101
+  command 7 response 107
+  command 1 response 101
+  command 7 response 107
+  command 1 response 101
+  command 6 response 106
+PASS contract
+PASS owned helper reaped

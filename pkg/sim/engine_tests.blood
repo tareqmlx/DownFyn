@@ -1,0 +1,13 @@
+namespace sim
+test "lost add reconciles by GID and duplicate replies do nothing" {
+    provide { Local } { assert contract.lost_add() }
+}
+test "a delayed poll cannot undo completion" {
+    provide { Local } { assert contract.cancel_at_completion() }
+}
+test "replacement session fences replies even with the same serial" {
+    provide { Local } { assert contract.stale_session() }
+}
+test "shutdown fences a pending operation" {
+    provide { Local } { assert contract.shutdown_pending() }
+}

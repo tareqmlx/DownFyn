@@ -1,0 +1,140 @@
+Downfyn · 2026-12-28 · native feasibility run
+ProductName:		macOS
+ProductVersion:		27.3.1
+BuildVersion:		26C91
+arm64
+Xcode 27.3
+Build version 27C47
+macOS SDK 27.3 build 26C57
+Apple clang version 21.0.0 (clang-2100.5.3.3)
+Target: arm64-apple-darwin27.3.0
+Thread model: posix
+      Chipset Model: Apple M4
+      Total Number of Cores: 10
+      Metal: Supported
+XcodeGen 2.49.1
+Python 3.15.3
+actionlint v1.7.9
+
+blood --version
+blood 0.0.25 (store vintage #e480e909)
+blood build ui.checklist.main --release -o .local/build/checklist
+ok: built ui.checklist.main -> .local/build/checklist
+blood check
+ok: check
+blood lint
+ok: 0 lint findings
+blood test
+ok listed=0 picked=9 executed=6 passed=9 failed=0 skipped=0 refused=0 cached=3
+blood --frozen test --release (cold cache)
+ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
+blood build store.main --release -o .local/build/store
+ok: built store.main -> .local/build/store
+blood build probe.main --release -o .local/build/probe
+ok: built probe.main -> .local/build/probe
+blood build downfyn.main --release -o .local/build/Downfyn
+ok: built downfyn.main -> .local/build/Downfyn
+
+Target:         aarch64-apple-darwin27.3.0
+CXXFLAGS:       -O2 -std=c++14
+SSL Support:    yes
+AppleTLS:       no (LDFLAGS='')
+GnuTLS:         no (CFLAGS='' LIBS='')
+LibGcrypt:      no (CFLAGS='' LIBS='')
+LibCares:       no (CFLAGS='' LIBS='')
+Libssh2:        no (CFLAGS='' LIBS='')
+Bittorrent:     no
+Metalink:       no
+XML-RPC:        no
+Message Digest: openssl
+WebSocket:      no (CFLAGS='' LIBS='')
+aria2 version 1.37.0
+Enabled Features: HTTPS, Message Digest
+Libraries: OpenSSL/3.5.0j
+Compiler: Apple LLVM 21.0.0 (clang-2100.5.3.3)
+OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+50913458f1b8177e8a094bb49efec55f5c7d13c6fedd06feef828207a2eba1c6  .local/build/blood
+991650befae985176a4e7f46271dfb6c3272b507e9152781c19fb23c0cb780b9  package.lock
+0b6b04da1407c6f7dc9e2cefe82961127b949a98628b4842c3bcb6431ba824b8  engine/redirect.patch
+
+55fca22f6183c138964a8ec9c7969a00f400b3e2bbf367ecf70fa4b4fcfaaf73  Downfyn.app/Contents/MacOS/Downfyn
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 27.3
+Downfyn.app/Contents/MacOS/Downfyn:
+	/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.30.113)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.20.11)
+	/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.2.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.2.3)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers (compatibility version 1.0.0, current version 709.0.0)
+	/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)
+	/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 780.2.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+
+1c80c04ef15ed3570aebb52622cda6b705f968b86275d9d4dd639597157afe4c  aria2c
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 27.3
+aria2c:
+	/System/Library/Frameworks/Security.framework/Versions/A/Security (compatibility version 1.0.0, current version 62460.61.3)
+	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+
+1055f409d80bf065ca054c807e965dd89c6c898ba505abefcd03867e1ec5920d  store
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 27.3
+store:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+
+97c2ff89d59a17b19f9c1b3d5683d921450b29ca0c56eb3a66a7941703308dec  probe
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 27.3
+probe:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+
+a2a0397cf66e47946a7933490baea49d63b6a043d2c12d50837fe758f28ce614  checklist
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 27.3
+checklist:
+	/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0, current version 2775.30.113)
+	/System/Library/Frameworks/Metal.framework/Versions/A/Metal (compatibility version 1.0.0, current version 384.7.0)
+	/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore (compatibility version 1.2.0, current version 1223.20.11)
+	/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText (compatibility version 1.0.0, current version 910.2.0)
+	/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics (compatibility version 64.0.0, current version 2050.2.3)
+	/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO (compatibility version 1.0.0, current version 1.0.0)
+	/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers (compatibility version 1.0.0, current version 709.0.0)
+	/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0, current version 170.0.0)
+	/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo (compatibility version 1.2.0, current version 780.2.0)
+	/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface (compatibility version 1.0.0, current version 1.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+	/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 5027.2.9)
+	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
+	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
+
+bd55b5d95247eab9e40b14061449df25f282dbf15ffc0cac3402f0b35bab4889  openssl
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk 27.3
+openssl:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)

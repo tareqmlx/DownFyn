@@ -1,0 +1,43 @@
+namespace domain
+
+test "a complete nonzero GID preserves leading zeroes" {
+    assert valid_gid("00000000000000ab")
+    assert !valid_gid("0000000000000000")
+    assert !valid_gid("00ab")
+    assert !valid_gid("fffffffffffffffg")
+}
+
+test "history forgets all URL components unless consented" {
+    let url = "https://private.example.invalid/secret?token=synthetic"
+    assert source(url, false) == .Ok(HistorySource { label: "HTTPS download", original: .None })
+    assert source(url, true) == .Ok(HistorySource { label: "HTTPS download", original: .Some(url) })
+    for raw in ["file:///x", "ftp://a", "https://a:b@x", "http://@x", "https://", "http:///a", "http://a b"] {
+        assert source(raw, false) == .Err(.InvalidInput)
+    }
+}
+
+test "terminal state, identity, and publication fences" {
+    let j = Job { attempt: Attempt { job: 1, session: "s", gid: "00000000000000ff" }, phase: .Running }
+    assert j.issue(.Pause) is .Ok(_)
+    let reply = Reply { attempt: j.attempt.clone(), serial: 1, result: .Ok(.Snapshot(Snapshot { status: .Complete })) }
+    reply.attempt.job = 2
+    assert !j.accept(reply)
+    reply.attempt.job = 1
+    assert j.accept(reply)
+    assert j.phase == .Finalizing
+    assert !allows(j.phase, .Reveal)
+    assert !allows(j.phase, .Cancel)
+    assert allows(.Completed, .Reveal)
+    assert !allows(.Cancelled, .Retry)
+    assert allows(.NeedsSource, .SupplySource)
+    assert !allows(.NeedsSource, .Resume)
+}
+
+test "a timeout allows reconciliation, never automatic resubmission" {
+    let j = Job { attempt: Attempt { job: 1, session: "s", gid: "00000000000000ff" } }
+    assert j.issue(.AddPaused) is .Ok(_)
+    assert j.accept(Reply { attempt: j.attempt.clone(), serial: 1, result: .Err(.Timeout) })
+    assert j.phase == .Reconnecting
+    assert j.issue(.AddPaused) is .Err(.InvalidState)
+    assert j.issue(.Observe) is .Ok(_)
+}

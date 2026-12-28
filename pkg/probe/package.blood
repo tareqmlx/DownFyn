@@ -1,0 +1,6 @@
+Package {
+    name: "probe"
+    entry: "probe.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "bridge", caps: [.Stdio] }, Dep { name: "domain", caps: [] }, Dep { name: "ports", caps: [] }, Dep { name: "contract", caps: [] }]
+}

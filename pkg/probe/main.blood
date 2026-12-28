@@ -1,0 +1,39 @@
+namespace probe
+
+priv layer Live: ports.Engine, contract.Fixture needs { std.sys.Stdio } {
+    fn execute(request: domain.Request) -> Result<domain.Success, domain.Failure> {
+        let op: u8 = match request.command {
+            .AddPaused => 1
+            .Observe => 2
+            .Pause => 3
+            .Resume => 4
+            .Cancel => 5
+            .Shutdown => 6
+            .Move(_) => return .Err(.InvalidState)
+        }
+        let code = bridge.exchange(op)
+        if code == 106 { return .Ok(.Stopped) }
+        let status: domain.Observed = match code {
+            100 => .Complete
+            101 => .Paused
+            102 => .Removed
+            103 => .Waiting
+            104 => .Error
+            _ if code < 100 => .Active
+            _ => return .Err(.Offline)
+        }
+        .Ok(.Snapshot(domain.Snapshot { status }))
+    }
+    fn restart() -> bool { bridge.exchange(7) == 107 }
+    fn finish() -> bool { bridge.exchange(8) == 100 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { Live } {
+        if !contract.lost_add() { return 1 }
+        if !contract.Fixture.restart() || !contract.cancel_at_completion() { return 2 }
+        if !contract.Fixture.restart() || !contract.stale_session() { return 3 }
+        if !contract.Fixture.restart() || !contract.shutdown_pending() { return 4 }
+        0
+    }
+}

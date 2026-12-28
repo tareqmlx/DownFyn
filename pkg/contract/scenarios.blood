@@ -1,0 +1,84 @@
+namespace contract
+
+// Only test drivers implement these controls. Both drivers bind one isolated
+// attempt to the same deterministic fixture. All timing below is logical.
+pub service Fixture {
+    fn restart() -> bool
+    fn finish() -> bool
+}
+
+@derive(Copy) pub enum Delivery { After(u64), Twice(u64), Lost }
+priv struct Scheduled { due: u64, reply: domain.Reply }
+pub struct Link { priv queue: Vec<Scheduled> = [] }
+
+pub fn Link.send(mut link: Link, mut job: domain.Job, command: domain.Command, delivery: Delivery) -> bool needs { ports.Engine } {
+    let .Ok(req) = job.issue(command) else { return false }
+    let result = ports.Engine.execute(req)
+    let reply = domain.Reply { attempt: req.attempt.clone(), serial: req.serial, result }
+    match delivery {
+        .Lost => {}
+        .After(due) => link.queue.push(Scheduled { due, reply: move reply })
+        .Twice(due) => {
+            link.queue.push(Scheduled { due, reply: reply.clone() })
+            link.queue.push(Scheduled { due: due + 1, reply: move reply })
+        }
+    }
+    true
+}
+
+pub fn Link.deliver(mut link: Link, mut job: domain.Job, tick: u64) -> u64 {
+    let accepted = 0u64
+    loop {
+        let next = link.queue.len()
+        for i in 0..link.queue.len() {
+            if link.queue[i].due <= tick && (next == link.queue.len() || link.queue[i].due < link.queue[next].due) {
+                next = i
+            }
+        }
+        if next == link.queue.len() { break }
+        let item = link.queue.remove(next) ?? break
+        if job.accept(item.reply) { accepted += 1 }
+    }
+    accepted
+}
+
+pub fn job(session: str) -> domain.Job {
+    domain.Job { attempt: domain.Attempt { job: 7, session: session.clone(), gid: "000000000000000a" } }
+}
+
+pub fn lost_add() -> bool needs { ports.Engine } {
+    let j = job("first")
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .Lost) || j.phase != .Submitting { return false }
+    if net.send(mut j, .AddPaused, .After(0)) { return false }
+    net.send(mut j, .Observe, .Twice(4)) && net.deliver(mut j, 3) == 0 &&
+        net.deliver(mut j, 4) == 1 && j.phase == .Paused && net.deliver(mut j, 5) == 0
+}
+
+pub fn cancel_at_completion() -> bool needs { ports.Engine, Fixture } {
+    let j = job("first")
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .After(0)) || net.deliver(mut j, 0) != 1 { return false }
+    if !net.send(mut j, .Resume, .Twice(1)) || net.deliver(mut j, 1) != 1 || j.phase != .Running { return false }
+    if !Fixture.finish() { return false }
+    if !net.send(mut j, .Cancel, .After(3)) || net.deliver(mut j, 2) != 0 { return false }
+    // The UI cancellation was queued while the earlier active snapshot was visible.
+    net.deliver(mut j, 3) == 1 && j.phase == .Finalizing && !net.send(mut j, .Cancel, .After(9))
+}
+
+pub fn stale_session() -> bool needs { ports.Engine, Fixture } {
+    let j = job("first")
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .After(5)) || !Fixture.restart() { return false }
+    j = job("replacement")
+    if !net.send(mut j, .AddPaused, .After(8)) { return false }
+    net.deliver(mut j, 5) == 0 && j.phase == .Submitting && net.deliver(mut j, 8) == 1 && j.phase == .Paused
+}
+
+pub fn shutdown_pending() -> bool needs { ports.Engine } {
+    let j = job("first")
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .After(9)) || !net.send(mut j, .Shutdown, .After(1)) { return false }
+    if net.send(mut j, .Observe, .After(2)) || net.deliver(mut j, 1) != 1 { return false }
+    net.deliver(mut j, 9) == 0 && j.phase == .Stopped && !net.send(mut j, .AddPaused, .After(10))
+}

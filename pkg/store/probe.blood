@@ -1,0 +1,24 @@
+namespace store
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        provide { sql.sqlite.Open("probe.db", readers: 0) } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+            if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 { return 2 }
+            sql.exec_script("CREATE TABLE IF NOT EXISTS proof (id INTEGER PRIMARY KEY)")?
+            let count = sql.scalar<i64>("SELECT count(*) FROM proof", [])?
+            if count == 0 {
+                let _ = sql.exec("INSERT INTO proof VALUES (1)", [])?
+                std.sys.Stdio.write_out(std.bytes.of_str("committed\n").view_of())?
+            } else if count == 1 && sql.scalar<i64>("SELECT id FROM proof", [])? == 1 {
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    let _ = tx.exec(sql.frag("INSERT INTO proof VALUES (2)"))?
+                    std.sys.Stdio.write_out(std.bytes.of_str("in-transaction\n").view_of())?
+                    let input = std.bytes.Bytes.new()
+                    let _ = std.sys.Stdio.read_in_max(mut input, 1)?
+                })?
+            } else { return 3 }
+        }
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("Store proof failed"); 1 } }
+}
