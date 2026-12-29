@@ -46,6 +46,15 @@ test "rendered controls dispatch without blocking and the field accepts paste wh
     input(mut scene, mut s, mut host, .Resize { width: 400.0, height: 160.0 }, commands, replies)
     input(mut scene, mut s, mut host, .Wheel { x: 50.0, y: 85.0, dy: 100.0 }, commands, replies)
     assert scene.scroll_of(root) > 0.0
+    input(mut scene, mut s, mut host, .Key { key: .PageUp, mods: ui.Mods {} }, commands, replies)
+    assert s.pages == -1.0
+    page(mut scene, mut s)
+    assert scene.scroll_of(root) == 0.0
+    input(mut scene, mut s, mut host, .Key { key: .PageDown, mods: ui.Mods {} }, commands, replies)
+    assert s.pages == 1.0
+    page(mut scene, mut s)
+    assert scene.scroll_of(root) > 0.0 && s.pages == 0.0
+    assert s.pending && commands.try_recv() is .Err(_)
     assert host.core.gpu.error is .None
 }
 

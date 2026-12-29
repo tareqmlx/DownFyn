@@ -4,6 +4,21 @@ import AppKit
 
 final class WindowTests: XCTestCase {
     @MainActor
+    func testChecklist() {
+        continueAfterFailure = false
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let app = XCUIApplication(url: project.appendingPathComponent("Checklist.app"))
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        let docs = window.checkBoxes["Docs reviewed"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 4), window.debugDescription)
+        docs.click()
+        XCTAssertTrue(window.buttons["Publish"].wait(for: \.isEnabled, toEqual: true, timeout: 4))
+    }
+
+    @MainActor
     private func openProof() -> XCUIApplication {
         continueAfterFailure = false
         // The fixture controller owns the process and its stdin/stdout bridge.
@@ -51,6 +66,29 @@ final class WindowTests: XCTestCase {
     }
 
     @MainActor
+    func testResizeAndScroll() {
+        let app = openProof()
+        let window = app.windows.firstMatch
+        let field = window.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        let height = window.frame.height
+        let bottom = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1))
+            .withOffset(CGVector(dx: 0, dy: -2))
+        bottom.click(forDuration: 0.2, thenDragTo: bottom.withOffset(CGVector(dx: 0, dy: -150)))
+        XCTAssertLessThan(window.frame.height, height - 90)
+        XCTAssertGreaterThan(field.frame.minY, window.frame.maxY)
+        window.typeKey(.pageDown, modifierFlags: [])
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 4), window.debugDescription)
+        field.click()
+        field.typeText("after resize")
+        XCTAssertEqual(field.value as? String, "after resize")
+        window.typeKey(.pageUp, modifierFlags: [])
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: false, timeout: 4))
+        window.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 6))
+    }
+
+    @MainActor
     func testDownload() throws {
         let app = openProof()
         let window = app.windows.firstMatch
@@ -75,6 +113,7 @@ final class WindowTests: XCTestCase {
         pause.click()
         let resume = window.buttons["Resume"]
         XCTAssertTrue(resume.waitForExistence(timeout: 4))
+        XCTAssertEqual(field.value as? String, "still responsive")
         resume.click()
         XCTAssertTrue(window.buttons["Download again"].waitForExistence(timeout: 20))
         window.typeKey(.escape, modifierFlags: [])

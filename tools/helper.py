@@ -5,6 +5,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -37,11 +38,11 @@ def owns_listener(pid, port):
         return [line for line in result.stdout.splitlines() if line.startswith("n")] == [f"n{HOST}:{port}"]
     if sys.platform == "win32":
         netstat = Path(os.environ["SystemRoot"]) / "System32/netstat.exe"
-        result = subprocess.run([netstat, "-ano", "-p", "TCP"], capture_output=True,
+        result = subprocess.run([netstat, "-ano"], capture_output=True,
                                 timeout=3, creationflags=FLAGS)
         rows = [line.split() for line in result.stdout.decode("ascii", "ignore").splitlines()]
-        return [row[1] for row in rows if len(row) == 5 and row[-1] == str(pid)
-                and row[2] == "0.0.0.0:0"] == [f"{HOST}:{port}"]
+        return result.returncode == 0 and [row[1] for row in rows if len(row) == 5 and row[-1] == str(pid)
+                and row[2] in ("0.0.0.0:0", "[::]:0")] == [f"{HOST}:{port}"]
     process = Path("/proc") / str(pid)
     sockets = set()
     for fd in (process / "fd").iterdir():
@@ -65,6 +66,21 @@ class Refused(Exception):
     """RPC rejection. Never include the body, URL or token in an exception."""
 
 
+def rpc_result(data, ident, status):
+    message = json.loads(data)
+    if (not isinstance(message, dict) or message.get("id") != ident or message.get("jsonrpc") != "2.0"
+            or ("error" in message) == ("result" in message)):
+        raise RuntimeError("unexpected RPC envelope")
+    if "error" in message:
+        error = message["error"]
+        if not isinstance(error, dict) or type(error.get("code")) is not int:
+            raise RuntimeError("unexpected RPC error")
+        raise Refused()
+    if status != 200:
+        raise RuntimeError("unexpected RPC status")
+    return message["result"]
+
+
 class Child:
     def __init__(self, binary, digest, profile, ca):
         self.path = binary.resolve(strict=True)
@@ -73,9 +89,14 @@ class Child:
         self.ca = ca
         self.serial = 0
         self.process = None
+        self.token = None
         self.environment = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
         self.environment.update(HOME=str(profile), TMPDIR=str(profile), TEMP=str(profile),
                                 TMP=str(profile), USERPROFILE=str(profile), LC_ALL="C")
+
+    @staticmethod
+    def choose_port():
+        return 49152 + secrets.randbelow(16384)
 
     def start(self):
         if self.process is not None:
@@ -87,7 +108,7 @@ class Child:
         if b"OpenSSL/3.5.0j" not in version and b"OpenSSL/3.5.10" not in version:
             raise RuntimeError("unexpected TLS backend")
         for _ in range(3):
-            self.port = 49152 + secrets.randbelow(16384)
+            self.port = self.choose_port()
             self.token = "token:" + secrets.token_hex(32)
             self.bound = threading.Event()
             try:
@@ -96,10 +117,12 @@ class Child:
                     self.stop(graceful=False)
                     continue
                 version = self.call("getVersion")
-                if version["version"] != "1.37.0" or sorted(version["enabledFeatures"]) != ["HTTPS", "Message Digest"]:
+                if (not isinstance(version, dict) or version.get("version") != "1.37.0" or
+                        version.get("enabledFeatures") not in (["HTTPS", "Message Digest"], ["Message Digest", "HTTPS"])):
                     raise RuntimeError("unexpected capabilities")
-                self.session = self.call("getSessionInfo")["sessionId"]
-                if not self.session:
+                info = self.call("getSessionInfo")
+                self.session = info.get("sessionId") if isinstance(info, dict) else None
+                if not isinstance(self.session, str) or not re.fullmatch("[0-9a-f]{40}", self.session):
                     raise RuntimeError("missing session")
                 return
             except BaseException:
@@ -130,20 +153,20 @@ summary-interval=0
 enable-color=false
 console-log-level=notice
 """
-        with tempfile.NamedTemporaryFile(dir=self.profile, mode="w", delete=False,
+        with tempfile.NamedTemporaryFile(dir=self.profile, mode="w", delete_on_close=False,
                                          encoding="utf-8", newline="\n") as stream:
             config = Path(stream.name)
             stream.write(options)
-        try:
+            stream.close()
             self.process = subprocess.Popen(
                 [self.path, f"--conf-path={config}"], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=self.profile,
                 env=self.environment, creationflags=FLAGS)
             self.reader = threading.Thread(target=self.drain, daemon=True)
             self.reader.start()
-            self.bound.wait(4)
-        finally:
-            config.unlink(missing_ok=True)
+            deadline = time.monotonic() + 4
+            while not self.bound.wait(0.05) and self.process.poll() is None and time.monotonic() < deadline:
+                pass
 
     def drain(self):
         expected = f"IPv4 RPC: listening on TCP port {self.port}".encode()
@@ -175,18 +198,14 @@ console-log-level=notice
             data = response.read(65537)
             if len(data) > 65536 or response.status not in (200, 400, 404, 500):
                 raise RuntimeError("invalid RPC transport")
-            message = json.loads(data)
-            if message.get("id") != ident or message.get("jsonrpc") != "2.0":
-                raise RuntimeError("unexpected RPC envelope")
-            if "error" in message:
-                raise Refused()
-            return message["result"]
+            return rpc_result(data, ident, response.status)
         finally:
             conn.close()
 
     def stop(self, graceful=True, *, interrupt_fixture=False):
         child = self.process
         if child is None:
+            self.token = None
             return
         clean = False
         try:

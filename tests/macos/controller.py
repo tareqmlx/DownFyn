@@ -1,11 +1,26 @@
 """Keep the fixture server outside the UI runner's sandbox."""
 from pathlib import Path
+import plistlib
 import select
+import shutil
 import subprocess
 import sys
 import time
 
 root = Path(".local/Downfyn Proof 測試")
+selected = sys.argv[-1].split("/")[-1]
+
+
+def stage_checklist():
+    # XCUITest needs an application URL for the unmodified upstream example.
+    contents = Path(".local/automation/Checklist.app/Contents")
+    (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / "checklist", contents / "MacOS")
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleName": "Checklist", "CFBundleExecutable": "checklist",
+        "CFBundleIdentifier": "org.downfyn.proof.checklist", "CFBundlePackageType": "APPL",
+        "CFBundleVersion": "1", "NSHighResolutionCapable": True,
+    }))
 
 
 def pending_close():
@@ -25,9 +40,11 @@ def pending_close():
     print("PASS delayed reply delivered and window process reaped", flush=True)
 
 
+stage_checklist()
 with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as runner:
     proof = None
     close_checked = False
+    resize = None
     try:
         for line in runner.stdout:
             print(line, end="", flush=True)
@@ -38,9 +55,20 @@ with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.ST
                 close_checked = True
             elif "testDownload" in line and proof is None:
                 proof = subprocess.Popen([sys.executable, "-u", root / "proof.py", "uitest"])
-        if runner.wait() or not close_checked or proof is None or proof.wait(timeout=12):
+            elif "testResizeAndScroll" in line and resize is None:
+                # No transfer is requested. Keep this window independent of
+                # the live helper run and its temporary test profile.
+                program = root / "Downfyn.app/Contents/MacOS/Downfyn"
+                resize = subprocess.Popen([program], stdin=subprocess.DEVNULL)
+        if (runner.wait()
+                or (selected in ("WindowTests", "testCloseWhilePending") and not close_checked)
+                or (selected in ("WindowTests", "testResizeAndScroll") and (resize is None or resize.wait(timeout=6)))
+                or (selected in ("WindowTests", "testDownload") and (proof is None or proof.wait(timeout=12)))):
             raise SystemExit("Window automation failed")
     finally:
+        if resize and resize.poll() is None:
+            resize.kill()
+            resize.wait(timeout=6)
         if proof and proof.poll() is None:
             proof.send_signal(2)
             proof.wait(timeout=12)

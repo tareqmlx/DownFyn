@@ -55,6 +55,18 @@ pub fn lost_add() -> bool needs { ports.Engine } {
         net.deliver(mut j, 4) == 1 && j.phase == .Paused && net.deliver(mut j, 5) == 0
 }
 
+pub fn lost_paused_cancel() -> bool needs { ports.Engine } {
+    let j = job("first")
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .After(0)) || net.deliver(mut j, 0) != 1 || j.phase != .Paused { return false }
+    if !net.send(mut j, .Cancel, .Lost) || j.pending != .Some(.Cancel) { return false }
+    if !net.send(mut j, .Observe, .Twice(1)) || net.deliver(mut j, 1) != 1 ||
+       j.phase != .Cancelled || net.deliver(mut j, 2) != 0 || domain.allows(j.phase, .Retry) { return false }
+    // A duplicate dispatched directly to the adapter must not remove the group twice.
+    let duplicate = domain.Request { attempt: j.attempt.clone(), serial: 2, command: .Cancel }
+    ports.Engine.execute(duplicate) == .Ok(.Snapshot(domain.Snapshot { status: .Removed }))
+}
+
 priv fn completion_race(command: domain.Command) -> bool needs { ports.Engine, Fixture } {
     let j = job("first")
     let net = Link {}
@@ -89,4 +101,34 @@ pub fn shutdown_pending() -> bool needs { ports.Engine } {
     if !net.send(mut j, .AddPaused, .After(9)) || !net.send(mut j, .Shutdown, .After(1)) { return false }
     if net.send(mut j, .Observe, .After(2)) || net.deliver(mut j, 1) != 1 { return false }
     net.deliver(mut j, 9) == 0 && j.phase == .Stopped && !net.send(mut j, .AddPaused, .After(10))
+}
+
+pub fn foreign_attempt() -> bool needs { ports.Engine } {
+    let j = job("first")
+    j.attempt.gid = "00000000000000bc"
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .After(0)) || net.deliver(mut j, 0) != 1 { return false }
+    let req = domain.Request { attempt: j.attempt.clone(), serial: 2, command: .Cancel }
+    req.attempt.job = 8
+    if ports.Engine.execute(req) != .Err(.Missing) { return false }
+    req.attempt.job = j.attempt.job
+    req.attempt.gid = "000000000000000a"
+    if ports.Engine.execute(req) != .Err(.Missing) { return false }
+    req.attempt.gid = j.attempt.gid.clone()
+    req.attempt.session = "previous"
+    if ports.Engine.execute(req) != .Err(.StaleSession) { return false }
+    net.send(mut j, .Observe, .After(1)) && net.deliver(mut j, 1) == 1 && j.phase == .Paused
+}
+
+pub fn out_of_order() -> bool needs { ports.Engine } {
+    let j = job("first")
+    let net = Link {}
+    if !net.send(mut j, .AddPaused, .After(0)) || net.deliver(mut j, 0) != 1 { return false }
+    if !net.send(mut j, .Resume, .After(1)) || net.deliver(mut j, 1) != 1 || j.phase != .Running { return false }
+    // The original poll times out. Its replacement is delivered first.
+    if !net.send(mut j, .Observe, .Twice(6)) || !net.send(mut j, .Observe, .After(2)) ||
+       net.deliver(mut j, 2) != 1 || j.accepted != 4 { return false }
+    if !net.send(mut j, .Pause, .After(3)) || net.deliver(mut j, 3) != 1 || j.phase != .Paused { return false }
+    if net.deliver(mut j, 7) != 0 || j.phase != .Paused { return false }
+    net.send(mut j, .Cancel, .After(8)) && net.deliver(mut j, 8) == 1 && j.phase == .Cancelled
 }

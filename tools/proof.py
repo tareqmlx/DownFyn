@@ -6,6 +6,7 @@ from pathlib import Path
 import argparse
 import json
 import os
+import re
 import secrets
 import select
 import socket
@@ -95,6 +96,7 @@ class Controller:
         self.origins = origins
         self.gid = GID
         self.session = None
+        self.paused_removal = None
         digest = json.loads((ROOT / "checksums.json").read_text())["aria2c" + EXT]
         self.child = Child(binary("aria2c"), digest, directory, origins.ca)
 
@@ -103,9 +105,11 @@ class Controller:
         self.child.start()
         require(self.child.session != self.session, "session not rotated")
         self.session = self.child.session
+        self.paused_removal = None
         self.origins.release.set()
 
     def add(self, url, gid=GID):
+        self.paused_removal = None
         self.gid = gid
         stage = Path(tempfile.mkdtemp(dir=self.directory))
         self.file = stage / "fixture.bin"
@@ -120,7 +124,17 @@ class Controller:
     def status(self):
         status = self.child.call("tellStatus", self.gid, [
             "gid", "status", "completedLength", "totalLength", "files", "errorCode"])
-        require(status["gid"] == self.gid, "wrong job")
+        require(isinstance(status, dict) and status.get("gid") == self.gid, "wrong job")
+        require(status.get("status") in ("active", "waiting", "paused", "removed", "complete", "error"),
+                "unknown transfer state")
+        for name in ("completedLength", "totalLength"):
+            value = status.get(name)
+            require(isinstance(value, str) and re.fullmatch("[0-9]{1,20}", value) and int(value) <= len(PAYLOAD),
+                    "invalid fixture length")
+        if status["status"] == "paused":
+            files = status.get("files")
+            require(isinstance(files, list) and len(files) == 1 and isinstance(files[0], dict)
+                    and isinstance(files[0].get("path"), str), "missing fixture path")
         return status
 
     def wait_for(self, *states):
@@ -129,7 +143,7 @@ class Controller:
             status = self.status()
             if status["status"] in states:
                 return status
-            require(status["status"] != "error", "transfer error " + status.get("errorCode", "?"))
+            require(status["status"] != "error", "transfer failed")
             time.sleep(0.06)
         raise TimeoutError("expected " + str(states))
 
@@ -144,16 +158,35 @@ class Controller:
         return {"paused": 101, "removed": 102, "waiting": 103, "error": 104}[state]
 
     def dispatch(self, op):
-        if op == 1:
-            return self.add(self.origins.https + "/slow")
+        # A lost Cancel reply can be reconciled only from a confirmed removal.
+        # aria2 has no tellStatus record for a removed paused group.
+        if op in (2, 5) and self.paused_removal == (self.session, self.gid):
+            require(self.child.call("getSessionInfo")["sessionId"] == self.session,
+                    "session changed after paused removal")
+            return 102
         if op == 2:
             return self.progress()
         if op in (3, 5):
             method, expected = ("pause", "paused") if op == 3 else ("remove", "removed")
+            paused = op == 5 and self.status()["status"] == "paused"
+            if paused:
+                before = self.child.call("getGlobalStat")
             try:
-                self.child.call(method, self.gid)
+                require(self.child.call(method, self.gid) == self.gid, "unexpected mutation GID")
             except Refused:
                 require(self.status()["status"] == "complete", "unexpected mutation refusal")
+            else:
+                if paused:
+                    # aria2 erases a paused (reserved) group immediately.
+                    # This single-job fixture must now have an empty queue,
+                    # with no new stopped result, in the same session.
+                    after = self.child.call("getGlobalStat")
+                    require(before["numWaiting"] == "1" and after["numWaiting"] == "0"
+                            and after["numActive"] == "0" and before["numStoppedTotal"] == after["numStoppedTotal"]
+                            and self.child.call("getSessionInfo")["sessionId"] == self.session,
+                            "paused removal was not confirmed")
+                    self.paused_removal = (self.session, self.gid)
+                    return 102
             self.wait_for(expected, "complete")
             return self.progress()
         if op == 4:
@@ -167,6 +200,7 @@ class Controller:
             self.restart()
             return 107
         if op == 8:
+            self.origins.release.set()
             self.wait_for("complete")
             return self.progress()
         if op == 9:
@@ -209,7 +243,15 @@ class Controller:
                 timeout.start()
             try:
                 while data := client.stdout.read(1):
-                    value = self.respond(data[0], mode)
+                    if data[0] == 1:
+                        require(mode == "contract", "unexpected fixture add")
+                        gid = client.stdout.read(16)
+                        require(re.fullmatch(b"[0-9a-f]{16}", gid) and gid != b"0" * 16, "invalid fixture GID")
+                        # Keep the transfer active until the test signals completion.
+                        self.origins.release.clear()
+                        value = self.add(self.origins.https + "/slow", gid.decode("ascii"))
+                    else:
+                        value = self.respond(data[0], mode)
                     if data[0] != 2:
                         print("  command", data[0], "response", value, flush=True)
                     client.stdin.write(bytes([value]))
@@ -244,6 +286,23 @@ class Controller:
                 peer.settimeout(2)
                 require(peer.recv(1) == b"", "sent bytes before verifying ownership")
         print("PASS wrong port and owner rejected before transmitting RPC data")
+
+        # Exercise the actual bind failure. The pre-existing listener must
+        # receive no traffic, even during the authenticated startup handshake.
+        from unittest.mock import patch
+        self.child.stop()
+        with socket.socket() as occupied:
+            if os.name == "nt":
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            occupied.bind((HOST, 0))
+            occupied.listen()
+            port = occupied.getsockname()[1]
+            with patch.object(self.child, "choose_port", side_effect=[port, self.child.choose_port(),
+                                                                     self.child.choose_port()]):
+                self.restart()
+            require(self.child.port != port and self.child.owned(), "did not replace occupied listener")
+            require(not select.select([occupied], [], [], 0)[0], "connected to occupied listener")
+        print("PASS private listener collision recovered on a fresh port")
 
     def interruption_tests(self):
         # Hold the fixture open after its first chunk so completion cannot win.

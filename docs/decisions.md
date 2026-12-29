@@ -1,4 +1,4 @@
-# Release decisions · 28 December 2026
+# Release decisions · 29 December 2026
 
 ## Product and data
 
@@ -22,6 +22,14 @@ Keep up to 1,000 finished entries for at most 30 days, whichever limit is reache
 - Use [aria2 1.37.0](https://github.com/aria2/aria2/releases/tag/release-1.37.0) at `02f2d0d8472b3c38c29b4dba8c75ebd5fdd2899a` with [one local patch](../engine/redirect.patch). Resolve each redirect, parse it with aria2 and reject credentials, non-HTTP(S) or HTTPS downgrades before committing the next URI. HTTP may upgrade. Once secure, a chain stays secure. JSON-RPC is required. Expect exactly HTTPS and Message Digest in getVersion. Disable automatic dependency discovery for the unused libraries listed in [build.sh](../engine/build.sh). FTP remains compiled upstream. The app accepts no FTP input.
 - Use a private static [OpenSSL 3.5.10](https://openssl-library.org/news/vulnerabilities-3.5/) on all hosts and the dated [Mozilla roots from curl](https://curl.se/docs/caextract.html) for product builds. Refresh at least monthly and on urgent revocation. The proof trusts only an ephemeral fixture certificate. No system trust edits. The [upstream GnuTLS change](https://github.com/aria2/aria2/commit/44aa33d40901b0f3751231c8029b6743cf31f789) is mandatory if that backend is ever considered. Check [Debian's tracker](https://security-tracker.debian.org/tracker/source-package/aria2) again before distribution. Retain CVE-2026-75421 and CVE-2026-71832 as open triage items. The proof makes no broad safety claim about 1.37.0.
 - Never silently float tags, accept a system daemon, use a local TLS fallback or refresh a lock during CI. Review each patch against the exact upstream source, keep a dated diff and checksum, prefer upstream fixes and repeat all three desktop runs for compiler, TLS, helper or GPU changes.
+
+## Input review on 29 December
+
+Keep Blood 0.0.25 for this proof. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) describes breaking pattern and package changes. Review the compiler and package update together before changing the archive and lock digests. The [advisory list](https://github.com/anomalyco/blood/security/advisories) still contains the seven entries reviewed on 28 December.
+
+**TLS-UPDATE** blocks external transfers. The [OpenSSL 3.5 advisory list](https://openssl-library.org/news/vulnerabilities-3.5/) references fixes in 3.5.11. The [download inventory](https://openssl-library.org/source/) consulted for this build listed 3.5.10 and the upstream 3.5.11 release tag could not be verified. Retain 3.5.10 only for the controlled fixture. Reconcile the advisory list with a verified release archive, update the pin and repeat native tests before accepting external sources. [Debian's aria2 tracker](https://security-tracker.debian.org/tracker/source-package/aria2) still lists the three issues above, including the GnuTLS issue CVE-2026-8367.
+
+The build compares the compiler with the executable in its pinned archive and checks the dependency lock against its recorded digest. A local receipt binds the helper source archives, redirect patch and build script to the resulting aria2c and OpenSSL executables. Packaging checks the receipt again. These checks detect accidental drift. Distribution still requires independent signature and source review.
 
 ## GitHub distribution
 

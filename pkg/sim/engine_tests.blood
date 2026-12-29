@@ -2,6 +2,9 @@ namespace sim
 test "lost add reconciles by GID and duplicate replies do nothing" {
     provide { Local } { assert contract.lost_add() }
 }
+test "a lost paused cancellation reconciles without offering retry" {
+    provide { Local } { assert contract.lost_paused_cancel() }
+}
 test "a delayed poll cannot undo completion" {
     provide { Local } { assert contract.cancel_at_completion() }
 }
@@ -14,6 +17,12 @@ test "replacement session fences replies even with the same serial" {
 test "shutdown fences a pending operation" {
     provide { Local } { assert contract.shutdown_pending() }
 }
+test "foreign requests cannot operate on the bound attempt" {
+    provide { Local } { assert contract.foreign_attempt() }
+}
+test "old running snapshots cannot undo a later confirmed pause" {
+    provide { Local } { assert contract.out_of_order() }
+}
 
 priv fn request(command: domain.Command) -> domain.Request {
     let j = contract.job("sim")
@@ -25,7 +34,7 @@ test "the simulator rejects commands with missing, invalid or closed state" {
     assert e.execute(request(.Observe)) == .Err(.Missing)
     assert e.execute(request(.Cancel)) == .Err(.Missing)
     assert e.current is .None
-    assert e.execute(request(.Resume)) == .Err(.InvalidState)
+    assert e.execute(request(.Resume)) == .Err(.Missing)
     assert e.execute(request(.AddPaused)) == .Ok(.Snapshot(domain.Snapshot { status: .Paused }))
     assert e.execute(request(.AddPaused)) == .Err(.Conflict)
     assert e.execute(request(.Move(0))) == .Err(.InvalidState)

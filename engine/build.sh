@@ -3,6 +3,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cache="$root/.local/build"
 build=$(mktemp -d "$cache/engine.XXXXXXXX")
+python3 "$root/tools/build.py" engine-inputs "$(basename "$build")"
 echo "Building private helper and TLS dependencies"
 cd "$build"
 export LC_ALL=C
@@ -40,4 +41,5 @@ make -j"$jobs" > "$build/aria2.log" 2>&1
 src/aria2c --version | tee "$build/version.log"
 grep -Fx "Enabled Features: HTTPS, Message Digest" "$build/version.log"
 "$build/ssl/bin/openssl" version | grep -F "OpenSSL 3.5.10 "
+python3 "$root/tools/build.py" engine-built "$(basename "$build")"
 basename "$build" > "$cache/engine-dir"

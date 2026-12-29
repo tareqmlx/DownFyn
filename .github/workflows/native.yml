@@ -31,13 +31,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 pkg-config libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1
+          sudo apt-get install -y clang-19 lld-19 pkg-config libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers weston xvfb xauth
           chmod +x tools/wgpu-cc
       - if: runner.os == 'Windows'
         uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
         with:
           msystem: UCRT64
-          install: make patch perl tar xz gzip diffutils mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+          install: make patch perl tar xz gzip diffutils mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
       - run: python tools/build.py fetch
       - if: runner.os == 'Windows'
         shell: msys2 {0}
@@ -46,18 +46,30 @@ jobs:
         run: bash engine/build.sh
       - run: python tools/build.py compile
       - run: python tools/build.py package
-      - run: python -u ".local/Downfyn Proof 測試/proof.py" test
+      - run: git diff --quiet HEAD
+      - name: Test relocated archive
+        run: python -m tools.qualify test
+      - name: Exercise Wayland and X11 independently
+        if: runner.os == 'Linux'
+        run: bash tests/linux/smoke.sh
+      - name: Exercise Win32 with the WARP software renderer
+        if: runner.os == 'Windows'
+        env:
+          BLOOD_UI_FORCE_WARP: '1'
+        run: python -m tools.qualify smoke
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: proof-${{ matrix.os }}
-          path: .local/artifacts/*
+          path: |
+            .local/artifacts/downfyn-proof-*
+            .local/artifacts/downfyn-helper-source-*
+            .local/artifacts/*.sha256
           if-no-files-found: error
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: logs-${{ matrix.os }}
-          path: .local/build/engine.*/*.log
-          if-no-files-found: warn
+          name: inventory-${{ matrix.os }}
+          path: .local/build/inventory.json
+          if-no-files-found: error
 
   draft:
     if: github.event_name == 'workflow_dispatch' && inputs.draft && github.ref == 'refs/heads/main'

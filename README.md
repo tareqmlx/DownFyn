@@ -12,7 +12,7 @@ Extract the matching proof archive, enter the extracted folder and use Python 3.
 python3 proof.py window
 ```
 
-Select **Add download**. Pause, resume, stall the server or stop the helper. **Retry** starts a fresh copy. The note field lets you try typing or pasting during a stall. **Escape** closes the window. The proof controller supplies the server and private engine connection, so launch through the script. Python is a test dependency. The product target is a self-contained native install.
+Select **Add download**. Pause, resume, stall the server or stop the helper. **Retry** starts a fresh copy. The note field lets you try typing or pasting during a stall. Use **Page Down** and **Page Up** to reach controls after shrinking the window. **Escape** closes the window. The proof controller supplies the server and private engine connection, so launch through the script. Python is a test dependency. The product target is a self-contained native install.
 
 ## Build from source
 
@@ -23,16 +23,15 @@ python3 tools/build.py fetch
 bash engine/build.sh
 python3 tools/build.py compile
 python3 tools/build.py package
-cd ".local/Downfyn Proof 測試"
-python3 proof.py test
-python3 proof.py smoke
+python3 -m tools.qualify test
+python3 -m tools.qualify smoke
 ```
 
-Run the Bash step in MSYS2 UCRT64 on Windows and the Python steps in a native shell. Use a source path without spaces for the upstream autotools build. The staged runtime deliberately has both spaces and non-ASCII characters.
+Run the Bash step in MSYS2 UCRT64 on Windows, with `mingw-w64-ucrt-x86_64-python` installed. Run the other steps in a native shell. Use a source path without spaces for the upstream autotools build. The staged runtime deliberately has both spaces and non-ASCII characters.
 
-- `compile` builds the upstream checklist, runs frozen check, lint and tests, and builds release binaries. For a quick offline test use `.local/build/blood --frozen test`.
-- `test` runs the SQLite, certificate, redirect, fixture and real-helper contract checks over loopback. `contract` runs just the shared scenarios. `smoke` opens the real native window and automates the transfer. A working display and GPU are required for `smoke`.
-- On macOS run `bash tests/macos/run.sh` from the checkout for the XCUITest. It requires Xcode and XcodeGen. Leave the test window in front until it closes.
+- `compile` builds the upstream checklist, runs frozen check, lint, debug and release tests, and builds release binaries. For a quick offline test use `.local/build/blood --frozen test` or `.local/build/bin/blood.exe --frozen test` on Windows.
+- `tools.qualify` verifies both archive digests, unpacks a fresh proof and checks its manifest. `test` writes a local build inventory and runs the SQLite, certificate, redirect, fixture and real-helper contract checks over loopback. `smoke` opens a native window and automates the transfer. A working display and graphics backend are required. For just the shared scenarios run `python3 proof.py contract` in an extracted proof.
+- On macOS run `bash tests/macos/run.sh` from the checkout for XCUITest. It requires Xcode and XcodeGen. Leave the test windows in front until they close. Append a case name such as `testResizeAndScroll` to run one case.
 - The [GitHub workflow](.github/workflows/native.yml) builds all three targets, with separate proof archives, matching helper source and SHA-256 lists. A manual run on main can collect them in a **draft** prerelease. Normal builds have read-only permissions. No signing keys are required.
 
 Downfyn's own source is [MIT licensed](LICENSE). See [NOTICE.md](NOTICE.md) for the separate helper and other dependencies.

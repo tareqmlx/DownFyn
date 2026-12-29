@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ OUT = ROOT / ".local/artifacts"
 PINS = json.loads((ROOT / "build-inputs.json").read_text())
 BLOOD = PINS["blood"]
 EXT = ".exe" if os.name == "nt" else ""
+COMPILER = "bin/blood.exe" if EXT else "blood"
 SYSTEM = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}[platform.system()]
 ARCH = {"AMD64": "x86_64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
 TARGET = SYSTEM + "-" + ARCH
@@ -31,6 +33,46 @@ def digest(file):
 def verify(file, expected):
     if digest(file) != expected:
         raise SystemExit(f"SHA-256 mismatch for {file.name}")
+
+
+def engine_inputs():
+    verify(ROOT / "engine/redirect.patch", PINS["patch"])
+    inputs = {"engine/build.sh": digest(ROOT / "engine/build.sh"), "engine/redirect.patch": PINS["patch"]}
+    for name in ("aria2.tar.xz", "openssl.tar.gz"):
+        expected = PINS["downloads"][name]["sha256"]
+        verify(BUILD / name, expected)
+        inputs[name] = expected
+    return inputs
+
+
+def engine_dir(name):
+    if not re.fullmatch(r"engine\.[a-zA-Z0-9]{8}", name) or (BUILD / name).is_symlink():
+        raise SystemExit("Invalid helper build directory")
+    return BUILD / name
+
+
+def engine_outputs(engine):
+    return {name: digest(engine / (name + EXT)) for name in ("aria2-1.37.0/src/aria2c", "ssl/bin/openssl")}
+
+
+def engine_receipt(engine, step):
+    # Verify the archives before extraction, then tie the binaries to the same
+    # source, patch and recipe. Never re-label a cached binary during packaging.
+    receipt = engine / "receipt.json"
+    inputs = {"target": TARGET, "inputs": engine_inputs()}
+    if step == "engine-inputs":
+        with receipt.open("x") as stream:
+            json.dump(inputs, stream)
+        return
+    if not receipt.is_file():
+        raise SystemExit("Missing helper build receipt. Run bash engine/build.sh again.")
+    saved = json.loads(receipt.read_text())
+    complete = {**inputs, "outputs": engine_outputs(engine)}
+    if step == "engine-built" and saved == inputs:
+        receipt.write_text(json.dumps(complete))
+    elif step != "package" or saved != complete:
+        raise SystemExit("Helper build changed. Run bash engine/build.sh again.")
+    return complete
 
 
 def download(filename, url, sha256):
@@ -67,33 +109,50 @@ def fetch():
     if not source.exists():
         subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "--depth=1",
                         "--branch", "v" + version, "https://github.com/anomalyco/blood.git", source], check=True)
-    revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
-    if revision != BLOOD["commit"]:
-        raise SystemExit("Blood source mismatch")
-    subprocess.run(["git", "-C", source, "diff", "--exit-code", "HEAD"], check=True)
-    original = digest(ROOT / "package.lock")
-    subprocess.run([BUILD / ("blood" + EXT), "pkg", "fetch"], check=True, cwd=ROOT)
-    verify(ROOT / "package.lock", original)
+    check_workspace()
+    # An empty cache needs one online fetch. The compiler refuses to populate
+    # it in frozen mode. Require the reviewed lock on both sides of this step.
+    subprocess.run([BUILD / COMPILER, "pkg", "fetch"], check=True, cwd=ROOT,
+                   env=dict(os.environ, BLOOD_TOOLCHAIN="local", BLOOD_TOOLCHAIN_AUTO="0"))
+    verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
     blood("pkg", "fetch")
 
 
+def check_workspace():
+    verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
+    suffix = ".zip" if EXT else ".tar.gz"
+    archive = BUILD / ("blood" + suffix)
+    verify(archive, BLOOD["archives"][TARGET])
+    with (zipfile.ZipFile(archive) if EXT else tarfile.open(archive)) as files:
+        with (files.open(COMPILER) if EXT else files.extractfile(COMPILER)) as member:
+            verify(BUILD / COMPILER, file_digest(member, "sha256").hexdigest())
+    source = BUILD / "source"
+    revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+    if revision != BLOOD["commit"]:
+        raise SystemExit("Blood source mismatch")
+    if subprocess.check_output(["git", "-C", source, "status", "--porcelain"]):
+        raise SystemExit("Blood source tree changed")
+
+
 def blood(*args, cwd=ROOT):
-    env = dict(os.environ, BLOOD_CPU="generic", BLOOD_TOOLCHAIN_AUTO="0")
+    env = dict(os.environ, BLOOD_CPU="generic", BLOOD_TOOLCHAIN_AUTO="0", BLOOD_TOOLCHAIN="local")
     if SYSTEM == "linux":
         env["BLOOD_CC"] = str(ROOT / "tools/wgpu-cc")
     if SYSTEM == "macos":
         env["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
-    command = [BUILD / ("blood" + EXT), "--frozen", *args]
+    command = [BUILD / COMPILER, "--frozen", *args]
     print("blood", args[0], flush=True)
     subprocess.run(command, check=True, env=env, cwd=cwd)
 
 
 def compile_all():
+    check_workspace()
     blood("--version")
     blood("build", "ui.checklist.main", "--release", "-o", BUILD / ("checklist" + EXT), cwd=BUILD / "source")
     blood("check")
     blood("lint")
     blood("test")
+    blood("test", "--release")
     for name in ("store", "probe", "downfyn"):
         filename = "Downfyn" if name == "downfyn" else name
         blood("build", name + ".main", "--release", "-o", BUILD / (filename + EXT))
@@ -151,9 +210,10 @@ def write_checksums(path, archives):
 
 
 def package():
-    engine = BUILD / (BUILD / "engine-dir").read_text().strip()
+    verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
+    engine = engine_dir((BUILD / "engine-dir").read_text().strip())
+    engine_receipt(engine, "package")
     aria = engine / "aria2-1.37.0"
-    verify(ROOT / "engine/redirect.patch", PINS["patch"])
     # Never add stale or unrelated files from a previous staging run to an archive.
     if PROOF.exists():
         previous = BUILD / "previous"
@@ -223,4 +283,7 @@ if __name__ == "__main__":
         raise SystemExit("Use Python 3.13 or newer")
     if TARGET not in PINS["targets"]:
         raise SystemExit(f"Unsupported proof host {TARGET}")
-    {"fetch": fetch, "compile": compile_all, "package": package}[sys.argv[1]]()
+    if sys.argv[1] in ("engine-inputs", "engine-built"):
+        engine_receipt(engine_dir(sys.argv[2]), sys.argv[1])
+    else:
+        {"fetch": fetch, "compile": compile_all, "package": package}[sys.argv[1]]()

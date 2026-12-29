@@ -62,6 +62,24 @@ priv fn sample_job() -> Job {
     Job { attempt: Attempt { job: 1, session: "s", gid: "00000000000000ff" } }
 }
 
+test "a stale pause or resume status and a short completion stay unconfirmed" {
+    for command in [Command.Pause, Command.Resume] {
+        let j = sample_job()
+        j.phase = if command == .Pause { .Running } else { .Paused }
+        assert j.issue(command) is .Ok(_)
+        let stale: Observed = if command == .Pause { .Active } else { .Paused }
+        let reply = Reply { attempt: j.attempt.clone(), serial: 1,
+            result: .Ok(.Snapshot(Snapshot { status: stale })) }
+        assert !j.accept(reply)
+        reply.result = .Ok(.Snapshot(Snapshot { status: .Complete, bytes: 9, total: .Some(10) }))
+        assert !j.accept(reply)
+        assert j.pending == .Some(command) && j.observed is .None && j.accepted == 0
+        reply.result = .Ok(.Snapshot(Snapshot { status: .Complete, bytes: 10, total: .Some(10) }))
+        assert j.accept(reply)
+        assert j.phase == .Finalizing && j.pending is .None
+    }
+}
+
 test "an unrelated status cannot confirm a mutation" {
     for command in [Command.AddPaused, Command.Cancel, Command.Move(0)] {
         let j = sample_job()

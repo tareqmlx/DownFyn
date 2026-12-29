@@ -1,19 +1,13 @@
-Downfyn · 2026-12-28 · native feasibility run
-Source baseline 61cbda2b351911b4aab8de2b49b99af800c1cb58 (modified working tree)
+Downfyn · 2026-12-29 · native feasibility run
+Source baseline 6ed48feb6326f8ab457ed36a6ed3216f779d03c7 (modified working tree)
 Source file hashes in macos-source.sha256
 ProductName:		macOS
 ProductVersion:		27.3.1
 BuildVersion:		26C91
 arm64
-Xcode 27.3
-Build version 27C47
+Xcode 27.3 build 27C47
 macOS SDK 27.3 build 26C57
 Apple clang version 21.0.0 (clang-2100.5.3.3)
-Target: arm64-apple-darwin27.3.0
-Thread model: posix
-      Chipset Model: Apple M4
-      Total Number of Cores: 10
-      Metal: Supported
 XcodeGen 2.49.1
 Python 3.15.3
 actionlint v1.7.9
@@ -27,15 +21,22 @@ ok: check
 blood lint
 ok: 0 lint findings
 blood test
-ok listed=0 picked=21 executed=10 passed=21 failed=0 skipped=0 refused=0 cached=11
+ok listed=0 picked=25 executed=13 passed=25 failed=0 skipped=0 refused=0 cached=12
+blood test --release
+ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
 blood build
 ok: built store.main -> .local/build/store
 blood build
 ok: built probe.main -> .local/build/probe
 blood build
 ok: built downfyn.main -> .local/build/Downfyn
-blood --frozen test --release
-ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
+
+python3 -m unittest discover -s tests
+.........s....
+----------------------------------------------------------------------
+Ran 14 tests in 0.008s
+
+OK (skipped=1)
 
 Target:         aarch64-apple-darwin27.3.0
 CXXFLAGS:       -O2 -std=c++14
@@ -59,9 +60,8 @@ OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
 991650befae985176a4e7f46271dfb6c3272b507e9152781c19fb23c0cb780b9  package.lock
 0b6b04da1407c6f7dc9e2cefe82961127b949a98628b4842c3bcb6431ba824b8  engine/redirect.patch
 
-17107d7029fb9d46336da48f1b1027171e48705b5c761570b2e2fcd274b388c0  Downfyn.app/Contents/MacOS/Downfyn
+e310bf2da9f66bab13ef5f578a5fc257c31c92221298db8b1126c939d6b2a8e1  Downfyn.app/Contents/MacOS/Downfyn
       cmd LC_BUILD_VERSION
-  cmdsize 32
  platform 1
     minos 15.0
       sdk 27.3
@@ -81,9 +81,8 @@ Downfyn.app/Contents/MacOS/Downfyn:
 	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 
-b33d8b21586907c032b9106b8d0f80700872f8b82a837fc071e698b2d883f4f4  aria2c
+42e0a96633f2059a63b01e495633f792e585156d47578689475384a9c3eeea36  aria2c
       cmd LC_BUILD_VERSION
-  cmdsize 32
  platform 1
     minos 15.0
       sdk 27.3
@@ -94,16 +93,14 @@ aria2c:
 
 9eb2b9797a87ba1c84db1dee44846b897072e06d504c530ceb1d58f5c4dfea83  store
       cmd LC_BUILD_VERSION
-  cmdsize 32
  platform 1
     minos 15.0
       sdk 27.3
 store:
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 
-7e03df370716141e952af8931db39a8c3730084db8beb4cddf4a4a2e2e43822e  probe
+814fb122ea0b6d04e9893580ef01b9ba46aac51fad6e865f6d94368bc1926006  probe
       cmd LC_BUILD_VERSION
-  cmdsize 32
  platform 1
     minos 15.0
       sdk 27.3
@@ -112,7 +109,6 @@ probe:
 
 a2a0397cf66e47946a7933490baea49d63b6a043d2c12d50837fe758f28ce614  checklist
       cmd LC_BUILD_VERSION
-  cmdsize 32
  platform 1
     minos 15.0
       sdk 27.3
@@ -132,9 +128,8 @@ checklist:
 	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 
-ccfd850b40f4b6d1f269b207b572d2de5adea3c50c34a234833f148be214811f  openssl
+238b918755aa3ff594d4779cf5f7dbd7ca8b3e73d7bbf5a28a48fa2e68c6cf69  openssl
       cmd LC_BUILD_VERSION
-  cmdsize 32
  platform 1
     minos 15.0
       sdk 27.3

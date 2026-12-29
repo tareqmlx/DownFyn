@@ -6,10 +6,67 @@ from unittest.mock import patch
 import os
 import tarfile
 
-from tools import build
+from tools import build, qualify
 
 
 class PackagingTests(TestCase):
+    def test_locked_inputs_and_source_revision_agree(self):
+        pin = build.BLOOD
+        lock = build.ROOT / pin["packages"]
+        build.verify(lock, pin["lock_sha256"])
+        deps = lock.read_text().split("LockedDep {")[1:]
+        self.assertTrue(deps)
+        for dep in deps:
+            self.assertIn(f'commit: "{pin["commit"]}"', dep)
+        build.verify(build.ROOT / "engine/redirect.patch", build.PINS["patch"])
+
+    def test_engine_receipt_rejects_stale_recipe_and_binary(self):
+        with TemporaryDirectory() as folder, patch.object(build, "engine_inputs", return_value={"patch": "v1"}) as inputs:
+            engine = Path(folder)
+            for name in ("aria2-1.37.0/src/aria2c", "ssl/bin/openssl"):
+                binary = engine / (name + build.EXT)
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b"fixture")
+            with self.assertRaises(SystemExit):
+                build.engine_receipt(engine, "package")
+            build.engine_receipt(engine, "engine-inputs")
+            with self.assertRaises(SystemExit):
+                build.engine_receipt(engine, "package")
+            build.engine_receipt(engine, "engine-built")
+            build.engine_receipt(engine, "package")
+            inputs.return_value = {"patch": "v2"}
+            with self.assertRaises(SystemExit):
+                build.engine_receipt(engine, "package")
+            inputs.return_value = {"patch": "v1"}
+            binary.write_bytes(b"changed")
+            with self.assertRaises(SystemExit):
+                build.engine_receipt(engine, "package")
+
+    def test_helper_compiler_version_ignores_runtime_and_build_versions(self):
+        for compiler, expected in [
+            ("mingw-w64 13.0.0 (stable) / gcc 15.2.0", "15.2.0"),
+            ("Apple LLVM 21.0.0 (clang-2100.5.3.3)", "21.0.0"),
+            ("gcc 13.3.0", "13.3.0"),
+            ("clang 19.1.7", "19.1.7"),
+        ]:
+            log = f"aria2 version 1.37.0\nCompiler: {compiler}\n"
+            self.assertEqual(qualify.helper_compiler_version(log), expected)
+        with self.assertRaises(RuntimeError):
+            qualify.helper_compiler_version("Compiler: mingw-w64 13.0.0\n")
+
+    def test_native_inventory_keeps_only_import_names(self):
+        for system, listing, expected in [
+            ("macos", "/private/build/app:\n\t/usr/lib/libSystem.B.dylib (version 1)", "libSystem.B.dylib"),
+            ("windows", "File: C:/private/build/app.exe\nImport {\n  Name: USER32.dll\n}", "USER32.dll"),
+            ("linux", " (NEEDED)     Shared library: [libwgpu_native.so]", "libwgpu_native.so"),
+        ]:
+            with patch.object(build, "SYSTEM", system), patch.object(qualify, "output", return_value=listing):
+                self.assertEqual(qualify.imports(Path("app")), [expected])
+        with patch.object(build, "SYSTEM", "linux"), patch.object(
+                qualify, "output", return_value=" (NEEDED) Shared library: [/private/build/lib.so]"):
+            with self.assertRaises(RuntimeError):
+                qualify.imports(Path("app"))
+
     def test_checksum_bytes_are_portable(self):
         with TemporaryDirectory() as folder:
             archive = Path(folder) / "sample.tar.gz"
