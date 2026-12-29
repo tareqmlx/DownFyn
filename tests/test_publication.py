@@ -19,7 +19,9 @@ class Publication(TestCase):
         cls.addClassCleanup(temp.cleanup)
         lib = Path(temp.name) / "platform.so"
         command = ["cc", "-shared", "-fPIC", ROOT / "pkg/transfer/platform.c", "-o", lib]
-        if sys.platform != "darwin":
+        if sys.platform == "darwin":
+            command.extend(["-framework", "CoreFoundation"])
+        else:
             command.append("-lcrypto")
         subprocess.run(command, check=True)
         host = ctypes.CDLL(str(lib)).df_host
@@ -134,3 +136,32 @@ class Publication(TestCase):
         self.assertTrue(self.call(15, 0))
         self.assertTrue(self.call(16, 0))
         self.assertEqual(self.final.read_bytes(), b"")
+
+    def test_policy_must_survive_until_publication(self):
+        self.approve()
+        self.file.chmod(0o700)
+        self.assertFalse(self.call(15))
+        self.assertFalse(self.final.exists())
+        self.assertFalse(self.call(20))
+        self.assertTrue(self.file.exists())
+
+    @skipUnless(sys.platform == "darwin", "macOS quarantine and normalization")
+    def test_quarantine_removal_blocks_publication_and_recovery(self):
+        self.approve()
+        subprocess.run(["xattr", "-d", "com.apple.quarantine", self.file], check=True)
+        self.assertFalse(self.call(15))
+        self.approve()
+        self.assertTrue(self.call(15))
+        subprocess.run(["xattr", "-d", "com.apple.quarantine", self.final], check=True)
+        self.assertFalse(self.call(16))
+        self.assertEqual(self.final.read_bytes(), b"held")
+
+    @skipUnless(sys.platform == "darwin", "APFS names")
+    def test_equivalent_names_have_one_key(self):
+        def key(name):
+            data = name.encode()
+            out = ctypes.create_string_buffer(4096)
+            n = self.host(22, data, len(data), 0, out, len(out))
+            self.assertGreater(n, 0)
+            return out.raw[:n]
+        self.assertEqual(key("Résumé"), key("re\u0301sume\u0301"))

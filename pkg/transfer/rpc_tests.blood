@@ -39,7 +39,7 @@ test "migration retains a transactionally consistent backup and rolls back inter
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, version INTEGER, payload TEXT); INSERT INTO queue VALUES(1,1,'original')")?
         upgrade()?
-        assert sql.scalar<i64>("SELECT version FROM queue WHERE id=1", [])? == 2
+        assert sql.scalar<i64>("SELECT version FROM queue WHERE id=1", [])? == 3
         assert sql.scalar<str>("SELECT payload FROM upgrade_backup", [])? == "original"
     }
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
@@ -69,5 +69,45 @@ test "failed inspection leaves a cancellable conflict without publication or del
         assert q.book.jobs[0].state == .Cancelled && !q.book.jobs[0].partial()
         q.book.prune(true)
         assert q.book.jobs.len() == 0 && q.book.archives.len() == 0
+    }
+}
+
+test "mirror and authenticated drafts have disjoint trust and retention rules" {
+    let d = Draft { name: "fixture.bin", url: "https://127.0.0.1/a", mirror: "https://127.0.0.1/b" }
+    assert d.problem() != ""
+    d.checksum = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+    assert d.problem() == ""
+    d.mirror = "http://127.0.0.1/b"
+    assert d.problem() != ""
+    d.mirror = ""
+    d.bearer = "synthetic"
+    assert d.problem() == ""
+    d.remember = true
+    assert d.problem() != ""
+    d.remember = false
+    d.bearer = "bad\r\nHeader"
+    assert d.problem() != ""
+    d.bearer = "synthetic"
+    d.url = "http://127.0.0.1/a"
+    assert d.problem() != ""
+    let q = Queue { sources: [Source { id: 1, url: "private", mirror: "other", bearer: "synthetic" }] }
+    let raw = std.json.encode(q.book)
+    assert !raw.contains("synthetic") && !raw.contains("private") && !raw.contains("other")
+}
+
+test "metalink imports bound data and reject unsafe children before showing a batch" {
+    let root = "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">"
+    let hash = "<hash type=\"sha-256\">91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938</hash>"
+    let url = "<url>https://127.0.0.1/a?x=1&amp;y=2</url>"
+    let file = "<file name=\"one.bin\">${hash}${url}</file>"
+    let two = "<file name=\"two.bin\"><url>https://127.0.0.1/b</url>${hash}</file>"
+    let rows = metalink("${root}${file}${two}</metalink>") ?? Vec.new<Draft>()
+    assert rows.len() == 2 && rows[0].imported && !rows[1].remember
+    assert rows[0].url == "https://127.0.0.1/a?x=1&y=2"
+    for bad in ["${root}${file}${file}</metalink>", "${root}${file}</file>", "${root}${file}",
+        "<!DOCTYPE x>${root}${file}</metalink>", "${root}<file name=\"../x\">${hash}${url}</file></metalink>",
+        "${root}<file name=\"x\">${hash}<url>ftp://127.0.0.1/x</url></file></metalink>",
+        "${root}<file name=\"x\">${url}</file></metalink>"] {
+        assert metalink(bad) is .None
     }
 }

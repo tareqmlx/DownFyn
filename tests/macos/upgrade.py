@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -46,8 +47,17 @@ class Upgrade(ExitStack):
     def exercise(self):
         if not self.app:
             return
-        for i in range(2):
-            (self.home / f"Version{i}.app").rename(self.app)
+        profile = self.home / "Library/Application Support/Downfyn"
+        saved = self.home / "baseline"
+        sentinel = self.home / "Downloads/retain.bin"
+        sentinel.write_bytes(b"keep")
+        for i in range(3):
+            if i == 2:
+                # Preserve newer state next to a restored consistent baseline.
+                profile.rename(self.home / "upgraded")
+                shutil.copytree(saved, profile)
+            source = self.home / ("Tested0.app" if i == 2 else f"Version{i}.app")
+            source.rename(self.app)
             (self.home / f"installed{i}").touch()
             with subprocess.Popen([self.app / "Contents/MacOS/Downfyn"],
                                   env=dict(os.environ, HOME=str(self.home))) as process:
@@ -57,10 +67,13 @@ class Upgrade(ExitStack):
                 finally:
                     if process.poll() is None:
                         process.terminate()
-            profile = self.home / "Library/Application Support/Downfyn"
             if not (profile / "queue.db").is_file() or (profile / "running").exists():
                 raise RuntimeError("Installed app lost profile or helper")
             self.app.rename(self.home / f"Tested{i}.app")
             if not i:
+                shutil.copytree(profile, saved)
+            if sentinel.read_bytes() != b"keep":
+                raise RuntimeError("Installation changed a completed file")
+            if i < 2:
                 time.sleep(2)
-        print("PASS isolated DMG installation and queue upgrade", flush=True)
+        print("PASS isolated DMG installation, queue upgrade and rollback", flush=True)

@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 
+LARGE_SIZE = (1 << 32) + 37
 PAYLOAD = bytes(range(256)) * 8192
 DIGEST = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
 if sha256(PAYLOAD).hexdigest() != DIGEST:
@@ -68,6 +69,28 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path
         header = self.headers.get("Range")
         f.log.append((self.server.scheme, path, header))
+        if path == "/private" and f.auth_target:
+            f.authorized = self.headers.get("Authorization") == "Bearer fixture-only"
+            if not f.authorized:
+                self.send_error(401)
+                return
+            self.send_response(302)
+            self.send_header("Location", f.auth_target + "/public")
+            self.send_header("Set-Cookie", "fixture=marker; Path=/; Secure")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.headers.get("Authorization") or self.headers.get("Cookie"):
+            f.leaked = True
+            self.send_error(403)
+            return
+        if path == "/large" and f.large:
+            self.send_response(200)
+            self.send_header("Content-Length", str(LARGE_SIZE))
+            self.end_headers()
+            for offset in range(0, LARGE_SIZE, len(PAYLOAD)):
+                self.wfile.write(PAYLOAD[:LARGE_SIZE - offset])
+            return
         if path in f.redirects:
             self.send_response(302)
             self.send_header("Connection", "close")
@@ -75,8 +98,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if re.fullmatch(r"/slow-[0-9]", path):
+            path = "/slow"
+        if path == "/hold" and f.replace_on_retry and sum(p == "/hold" for _, p, _ in f.log) > 1:
+            path = "/file"
+            f.payload = PAYLOAD[::-1]
         if path not in ("/file", "/slow", "/stall", "/hold", "/unknown", "/empty",
-                        "/no-range", "/interrupt", "/denied"):
+                        "/no-range", "/interrupt", "/denied", "/public"):
             self.send_error(404)
             return
         data = b"" if path == "/empty" else f.payload
@@ -128,9 +156,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Origins(ExitStack):
-    def __init__(self, directory: Path, openssl, *, https_only=False):
+    def __init__(self, directory: Path, openssl, *, https_only=False, auth=False, large=False):
         super().__init__()
         self.log = []
+        self.authorized = self.leaked = False
+        self.large = large
+        self.replace_on_retry = False
         self.ranges = True
         self.payload = PAYLOAD
         self.release = threading.Event()
@@ -140,6 +171,7 @@ class Origins(ExitStack):
         with ExitStack() as cleanup:
             self.http = None if https_only else self.start(cleanup, "http")
             self.https = self.start(cleanup, "https", key)
+            self.auth_target = self.start(cleanup, "https", key) if auth else None
             self.redirects = {} if https_only else {
                 "/relative": "/file",
                 "/same": self.https + "/file",

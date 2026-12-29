@@ -15,11 +15,14 @@ from tools.fixtures import Origins, DIGEST
 
 
 class Manager(ExitStack):
-    def __init__(self):
+    def __init__(self, workflow):
         super().__init__()
         home = Path(self.enter_context(tempfile.TemporaryDirectory())).resolve()
         self.home = home
+        self.workflow = workflow
         self.folder = home / "Downloads"
+        if workflow == "testBatch":
+            self.folder = home / "Downfyn Batch"
         self.folder.mkdir()
         project = build.ROOT / ".local/automation"
         contents = project / "Manager.app/Contents"
@@ -32,7 +35,7 @@ class Manager(ExitStack):
         }))
         engine = build.engine_dir((build.BUILD / "engine-dir").read_text().strip())
         build.engine_receipt(engine, "package")
-        self.origins = self.enter_context(Origins(home, engine / "ssl/bin/openssl"))
+        self.origins = self.enter_context(Origins(home, engine / "ssl/bin/openssl", https_only=True))
         self.origins.release.set()
         shutil.copy2(build.BUILD / "manager", mac / "Downfyn")
         shutil.copy2(engine / "aria2-1.37.0/src/aria2c", mac)
@@ -41,6 +44,9 @@ class Manager(ExitStack):
         shutil.copy2(self.origins.ca, resources / "roots.crt")
         (resources / "runtime.sha256").write_text(build.digest(mac / "aria2c") + build.digest(resources / "roots.crt"))
         (project / "origin.txt").write_text(self.origins.https)
+        if workflow == "testBatch":
+            (project / "folder.txt").write_text(str(self.folder))
+            self.callback((project / "folder.txt").unlink, missing_ok=True)
         self.process = subprocess.Popen([mac / "Downfyn"], env=dict(os.environ, HOME=str(home)))
         self.callback(self.stop)
 
@@ -57,6 +63,16 @@ class Manager(ExitStack):
             raise RuntimeError("Published bytes changed")
         if not subprocess.check_output(["/usr/bin/xattr", "-p", "com.apple.quarantine", payload]).startswith(b"0081;"):
             raise RuntimeError("Missing quarantine")
+        if self.workflow == "testBatch" and ((self.folder / "download-2.bin").exists() or
+                           any(self.folder.glob(".downfyn-*/payload*")) or
+                           sorted(p for _, p, _ in self.origins.log) != ["/file", "/hold"]):
+            counts = {key: sum(p == key for _, p, _ in self.origins.log)
+                      for key in ("/file", "/hold")}
+            partials = [p.name for p in self.folder.glob(".downfyn-*/payload*")]
+            published = (self.folder / "download-2.bin").exists()
+            raise RuntimeError(f"Batch requests {counts} of {len(self.origins.log)}, partials {partials}, published second {published}")
+        if self.workflow == "testIntegrity" and [p for _, p, _ in self.origins.log] != ["/interrupt", "/file"]:
+            raise RuntimeError("Missing mirror fallback")
         if (self.folder / "second.bin").exists() or any(path == "/empty" for _, path, _ in self.origins.log):
             raise RuntimeError("Cancelled paused download was started")
         profile = self.home / "Library/Application Support/Downfyn"

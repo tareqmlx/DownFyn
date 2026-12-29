@@ -118,6 +118,7 @@ class Child:
                     continue
                 version = self.call("getVersion")
                 if (not isinstance(version, dict) or version.get("version") != "1.37.0" or
+                        version.get("downfynPolicy") != "loopback-no-cookie-v1" or
                         version.get("enabledFeatures") not in (["HTTPS", "Message Digest"], ["Message Digest", "HTTPS"])):
                     raise RuntimeError("unexpected capabilities")
                 info = self.call("getSessionInfo")

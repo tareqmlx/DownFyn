@@ -3,6 +3,7 @@ Package {
     caps: [.Process, .Env, .Fs, .Clock, .Stdio]
     deps: [
         Dep { name: "domain" }
+        Dep { name: "xml", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

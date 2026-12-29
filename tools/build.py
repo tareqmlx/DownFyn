@@ -145,8 +145,36 @@ def blood(*args, cwd=ROOT):
     subprocess.run(command, check=True, env=env, cwd=cwd)
 
 
+def application_inputs():
+    # Only code and the explicitly selected toolchain inputs belong in this
+    # receipt. Never record absolute directories, account names or environment.
+    paths = [ROOT / name for name in ("workspace.blood", "package.lock", "build-inputs.json",
+                                      "tools/build.py", "tools/wgpu-cc")]
+    for folder in ("app", "pkg"):
+        paths.extend(p for p in (ROOT / folder).rglob("*")
+                     if p.suffix in {".blood", ".c", ".m", ".inc", ".h"} and p.is_file())
+    if any(p.is_symlink() or p.resolve() != p for p in paths):
+        raise SystemExit("Unexpected source link")
+    return {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(paths)}
+
+
+def application_receipt():
+    return {"target": TARGET, "inputs": application_inputs(), "compiler": digest(BUILD / COMPILER),
+            "cpu": "generic", "profile": "release", "outputs": {
+                name: digest(BUILD / (name + EXT))
+                for name in ("checklist", "store", "probe", "Downfyn", "manager", "driver")}}
+
+
+def verified_application():
+    path = BUILD / "application.json"
+    if not path.is_file() or json.loads(path.read_text()) != application_receipt():
+        raise SystemExit("Application build changed. Recompile before packaging.")
+    return json.loads(path.read_text())
+
+
 def compile_all():
     check_workspace()
+    inputs = application_inputs()
     blood("--version")
     blood("build", "ui.checklist.main", "--release", "-o", BUILD / ("checklist" + EXT), cwd=BUILD / "source")
     blood("check")
@@ -156,6 +184,10 @@ def compile_all():
     for name in ("store", "probe", "downfyn", "manager", "driver"):
         filename = "Downfyn" if name == "downfyn" else name
         blood("build", name + ".main", "--release", "-o", BUILD / (filename + EXT))
+    receipt = application_receipt()
+    if inputs != receipt["inputs"]:
+        raise SystemExit("Source changed during compilation")
+    (BUILD / "application.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
 
 
 def public_member(member):
@@ -210,6 +242,7 @@ def write_checksums(path, archives):
 
 
 def package():
+    verified_application()
     verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
     engine = engine_dir((BUILD / "engine-dir").read_text().strip())
     engine_receipt(engine, "package")

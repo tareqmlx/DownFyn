@@ -25,6 +25,9 @@ id_ed25519
 *.p8
 *.p12
 *.pfx
+*.cer
+*.keystore
+*.jks
 *.keychain-db
 *.mobileprovision
 *.provisionprofile
@@ -39,6 +42,12 @@ id_ed25519
 /store
 /checklist
 *.app/
+*.dmg
+*.deb
+*.pkg
+*.xcarchive/
+*.xcactivitylog
+Downfyn-*-source.tar.gz
 *.dSYM/
 *.o
 *.a

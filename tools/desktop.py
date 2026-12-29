@@ -6,9 +6,9 @@ import shutil
 import subprocess
 import tempfile
 
-from tools import build
+from tools import build, icons
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 BINARY = "Downfyn" + build.EXT
 HELPER = "aria2c" + build.EXT
 
@@ -38,10 +38,11 @@ def stage(folder):
 def macos(tmp, out):
     app = tmp / "Downfyn.app"
     stage(app / "Contents/MacOS")
+    (app / "Contents/Resources/Downfyn.icns").write_bytes(icons.icns())
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
         "CFBundleName": "Downfyn", "CFBundleIdentifier": "org.downfyn.internal",
         "CFBundleExecutable": "Downfyn", "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": VERSION, "CFBundleVersion": "7",
+        "CFBundleShortVersionString": VERSION, "CFBundleVersion": "8", "CFBundleIconFile": "Downfyn.icns",
         "LSMinimumSystemVersion": "15.0", "NSHighResolutionCapable": True,
     }))
     subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
@@ -54,10 +55,16 @@ def macos(tmp, out):
 
 def linux(tmp, out):
     stage(tmp / "opt/downfyn")
+    icon = tmp / "usr/share/icons/hicolor/256x256/apps/downfyn.png"
+    icon.parent.mkdir(parents=True)
+    icon.write_bytes(icons.png(256))
+    listing = subprocess.check_output(["readelf", "-d", tmp / "opt/downfyn/Downfyn"], text=True)
+    if "$ORIGIN" not in listing or "/usr/local/" in listing:
+        raise RuntimeError("Unexpected Vulkan loader search path")
     desktop = tmp / "usr/share/applications/downfyn.desktop"
     desktop.parent.mkdir(parents=True)
     desktop.write_text("[Desktop Entry]\nType=Application\nName=Downfyn\nExec=/opt/downfyn/Downfyn\n"
-                       "Terminal=false\nCategories=Network;FileTransfer;\n")
+                       "Icon=downfyn\nTerminal=false\nCategories=Network;FileTransfer;\n")
     (tmp / "DEBIAN").mkdir()
     (tmp / "DEBIAN/control").write_text(f"""Package: downfyn-internal
 Version: {VERSION}
@@ -68,10 +75,16 @@ Description: Downfyn internal loopback transfer build
 """)
     subprocess.run(["dpkg-deb", "--root-owner-group", "--build", tmp, out], check=True)
     subprocess.run(["dpkg-deb", "--info", out], check=True)
+    with tempfile.TemporaryDirectory() as extracted:
+        subprocess.run(["dpkg-deb", "--extract", out, extracted], check=True)
+        for file in tmp.rglob("*"):
+            if file.is_file() and "DEBIAN" not in file.parts:
+                build.verify(Path(extracted) / file.relative_to(tmp), build.digest(file))
 
 
 def windows(tmp, out):
     stage(tmp / "runtime")
+    (tmp / "runtime/Downfyn.ico").write_bytes(icons.ico())
     # Generate an ephemeral, untrusted test certificate only in the current
     # account. Never export a private key or install a trusted root.
     subprocess.run(["pwsh", "-NoProfile", "-File", build.ROOT / "tools/windows.ps1",
@@ -79,17 +92,23 @@ def windows(tmp, out):
 
 
 def package():
+    application = build.verified_application()
     ext = {"macos": "dmg", "linux": "deb", "windows": "exe"}[build.SYSTEM]
     build.OUT.mkdir(exist_ok=True)
     out = build.OUT / f"Downfyn-{VERSION}-{build.TARGET}.{ext}"
     with tempfile.TemporaryDirectory(dir=build.BUILD) as directory:
         recipes = {"macos": macos, "linux": linux, "windows": windows}
         recipes[build.SYSTEM](Path(directory), out)
+    helper = build.engine_dir((build.BUILD / "engine-dir").read_text().strip())
     report = {"version": VERSION, "target": build.TARGET, "sha256": build.digest(out),
+              "application": application, "helper": build.engine_receipt(helper, "package"),
+              "recipes": {name: build.digest(build.ROOT / "tools" / name)
+                          for name in ("desktop.py", "icons.py", "windows.ps1")},
               "trust": {"macos": "ad hoc", "windows": "ephemeral self-signed",
                         "linux": "SHA-256 only"}[build.SYSTEM]}
     out.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report))
+    build.check_build_paths([out.with_suffix(".json")])
+    print(f"Internal {out.name} {report['sha256']}")
 
 
 if __name__ == "__main__":

@@ -138,3 +138,34 @@ class PackagingTests(TestCase):
                     binary.write_bytes(str(path / "obj").encode())
                     with self.assertRaises(SystemExit):
                         build.check_build_paths([binary])
+
+    def test_candidate_rejects_unlisted_duplicate_and_modified_source(self):
+        from tools import candidate
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "source"
+            path.write_text("original")
+            allowed = {"source": build.digest(path)}
+            dest = Path(folder) / "test.tar.gz"
+            for names in (["source"], ["source", "source"], ["source", "private"], []):
+                with tarfile.open(dest, "w:gz") as archive:
+                    for name in names:
+                        archive.add(path, name, filter=build.public_member)
+                if names == ["source"]:
+                    candidate.verify_archive(dest, allowed)
+                    with self.assertRaises(RuntimeError):
+                        candidate.verify_archive(dest, {"source": "changed"})
+                else:
+                    with self.assertRaises(RuntimeError):
+                        candidate.verify_archive(dest, allowed)
+
+    def test_application_receipt_detects_source_and_binary_drift(self):
+        with TemporaryDirectory() as folder, patch.object(build, "BUILD", Path(folder)), \
+                patch.object(build, "application_receipt", return_value={"source": "a", "binary": "b"}) as actual:
+            with self.assertRaises(SystemExit):
+                build.verified_application()
+            (Path(folder) / "application.json").write_text('{"source":"a","binary":"b"}')
+            self.assertEqual(build.verified_application(), actual.return_value)
+            for key in ("source", "binary"):
+                actual.return_value = {"source": "a", "binary": "b", key: "changed"}
+                with self.assertRaises(SystemExit):
+                    build.verified_application()

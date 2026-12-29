@@ -11,7 +11,7 @@ extern service Menu {
 enum Msg {
     Tick, Show(Page), Exit, Close, Back, PageBy(bool), Select(u64), FilterBy(Filter),
     Link(u64, str), Filename(u64, str), Remember(u64, bool), Append, Drop(u64),
-    Paste, Pick, Folder(str), Search(str), Replacement(str), Rename(str),
+    Options(u64), Mirror(u64, str), Checksum(u64, str), Token(u64), Import, Paste, Pick, Folder(str), Search(str), Replacement(str), Rename(str),
     Copy(str), Reveal(str), Delete(str), Resume, Submit(bool), Send(transfer.Op),
     Jobs(str), Speed(str), ItemSpeed(str), Save, ApplySpeed, Motion(bool)
 }
@@ -35,11 +35,16 @@ struct Model {
     pending: bool = false
     submitting: bool = false
     paste: bool = false
+    options: Option<u64> = .None
+    token: Option<u64> = .None
+    importing: bool = false
+    batch_first: u64 = 0
     copy: str = ""
     reveal: str = ""
     pick: bool = false
     reduced: bool = true
     announce: str = ""
+    progress_ticks: u64 = 0
     scroll: f32 = 0.0
 }
 
@@ -57,7 +62,7 @@ fn Model.matches(m: Model) -> Vec<u64> {
     let indexes = Vec.new<u64>()
     let needle = std.text.lower(m.query)
     for i in 0..m.data.rows.len() {
-        let row = m.data.rows[i].clone()
+        let row = m.data.rows[i]
         if needle != "" && !std.text.lower(row.name).contains(needle) { continue }
         let keep = match m.filter {
             .All => true
@@ -81,8 +86,9 @@ fn Model.draft(mut m: Model, url: str) {
 }
 
 fn Model.import_links(mut m: Model, text: str) {
+    if text.len() > 524288 { m.message = "Paste up to 64 links."; return }
     let lines = std.text.split(text, "\n")
-    if lines.len() > 65 || text.len() > 524288 { m.message = "Paste up to 64 links."; return }
+    if lines.len() > 65 { m.message = "Paste up to 64 links."; return }
     let rows = Vec.new<str>()
     for line in lines {
         let trimmed = std.text.trim(line)
@@ -100,10 +106,10 @@ fn Model.import_links(mut m: Model, text: str) {
 
 fn Model.problem(m: Model, i: u64) -> str {
     let d = m.drafts[i].clone()
-    if !domain.fixture(d.url) { return "Use a 127.0.0.1 HTTP(S) link without credentials." }
-    if !domain.safe_name(d.name) { return "Choose a safe filename." }
+    let issue = d.problem()
+    if issue != "" { return move issue }
     for k in 0..i {
-        if d.url == m.drafts[k].url { return "Duplicate link" }
+        if d.overlaps(m.drafts[k]) { return "Duplicate link" }
         if std.text.lower(d.name) == std.text.lower(m.drafts[k].name) { return "Duplicate filename" }
     }
     ""
@@ -142,6 +148,8 @@ fn receive(mut m: Model, move data: transfer.Update) {
             if m.submitting && data.rows.len() != 0 {
                 m.selected = data.rows[data.rows.len()-1].id
                 m.drafts.clear()
+                m.options = .None
+                m.batch_first = 0
                 m.filter = .All
                 m.query = ""
                 m.first = ((data.rows.len()-1) / 5) * 5
@@ -155,16 +163,57 @@ fn receive(mut m: Model, move data: transfer.Update) {
     m.data = move data
     let shown = m.matches()
     if m.first >= shown.len() { m.first = 0 }
-    if shown.len() != 0 {
-        let selected = for index in shown { if m.data.rows[index].id == m.selected { break true } } else { false }
-        if !selected { m.selected = m.data.rows[shown[m.first]].id }
-    } else { m.selected = 0 }
+    for k in 0..shown.len() {
+        if m.data.rows[shown[k]].id == m.selected {
+            m.first = k / 5 * 5
+            return
+        }
+    }
+    if m.page == .Resume { m.page = .Queue }
+    m.select(if shown.len() == 0 { 0 } else { m.data.rows[shown[m.first]].id })
+}
+
+fn Model.select(mut m: Model, id: u64) {
+    m.selected = id
+    m.input = ""
+    m.rename = ""
+    m.item_speed = "0"
+    if m.current() is .Some(j) { m.item_speed = "${j.limit}" }
+}
+
+fn Model.choose_first(mut m: Model) {
+    let shown = m.matches()
+    m.select(if shown.len() > m.first { m.data.rows[shown[m.first]].id } else { 0 })
+}
+
+fn Model.import_document(mut m: Model, text: str) {
+    let rows = transfer.metalink(text) ?? {
+        m.message = "Check Metalink 4 format, local links, safe names and SHA-256 values."
+        return
+    }
+    if m.drafts.len() != 1 || m.drafts[0].url != "" {
+        m.message = "Import into an empty form to keep the files together."
+        return
+    }
+    m.drafts = move rows
+    m.batch_first = 0
+    m.options = .None
+    m.message = "Check the names and hashes against a trusted source before starting."
 }
 
 fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>) {
     match move msg {
         .Tick => {
             while events.try_recv() is .Ok(e) { receive(mut m, move e) }
+            m.progress_ticks += 1
+            if m.progress_ticks >= 40 {
+                m.progress_ticks = 0
+                if m.page == .Queue && m.announce == "" && m.data.status == "Ready" &&
+                    m.current() is .Some(j) && j.state == .Running && j.total != 0 {
+                    let percent = (j.bytes.to_f32() / j.total.to_f32() * 100.0).to_u64()
+                    m.announce = "Download ${percent} percent complete"
+                }
+            }
         }
         .Exit => cmds.quit()
         .Close => {
@@ -183,21 +232,23 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
                 if m.drafts.len() == 0 || !domain.safe_folder(m.folder) { m.message = "Choose a destination."; return }
                 for i in 0..m.drafts.len() {
                     let issue = m.problem(i)
-                    if issue != "" { m.message = "Link ${i+1} · ${issue}"; return }
+                    if issue != "" { m.batch_first = i / 2 * 2; m.message = "Link ${i+1} · ${issue}"; return }
                 }
             }
+            if p == .Review { m.batch_first = 0 }
             m.page = p
             m.message = ""
         }
-        .Select(id) => {
-            m.selected = id
-            m.input = ""
-            m.rename = ""
-            if m.current() is .Some(j) { m.item_speed = "${j.limit}" }
-        }
-        .FilterBy(f) => { m.filter = f; m.first = 0; m.selected = 0 }
-        .Search(s) => { m.query = move s; m.first = 0; m.selected = 0 }
+        .Select(id) => m.select(id)
+        .FilterBy(f) => { m.filter = f; m.first = 0; m.choose_first() }
+        .Search(s) => { m.query = move s; m.first = 0; m.choose_first() }
         .PageBy(next) => {
+            if m.page is .Add | .Review && m.drafts.len() > 2 {
+                if next && m.batch_first + 2 < m.drafts.len() { m.batch_first += 2 }
+                if !next && m.batch_first >= 2 { m.batch_first -= 2 }
+                m.options = .None
+                return
+            }
             let count = m.matches().len()
             if m.page != .Queue || count <= 5 {
                 m.scroll = if next { 1.0 } else { -1.0 }
@@ -205,14 +256,32 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
             }
             if next && m.first + 5 < count { m.first += 5 }
             if !next && m.first >= 5 { m.first -= 5 }
-            if count > m.first { m.selected = m.data.rows[m.matches()[m.first]].id }
+            m.choose_first()
         }
         .Folder(s) => m.folder = move s
-        .Link(i, s) if i < m.drafts.len() => m.drafts[i].url = move s
+        .Link(i, s) if i < m.drafts.len() => {
+            if m.drafts[i].url != s { m.drafts[i].bearer = "" }
+            m.drafts[i].url = move s
+        }
+        .Options(i) => m.options = if m.options == .Some(i) { .None } else { .Some(i) }
+        .Checksum(i, s) if i < m.drafts.len() => m.drafts[i].checksum = move s
+        .Mirror(i, s) if i < m.drafts.len() => m.drafts[i].mirror = move s
+        .Import => m.importing = true
+        .Token(i) if i < m.drafts.len() => {
+            if m.drafts[i].bearer != "" { m.drafts[i].bearer = "" }
+            else { m.token = .Some(i) }
+        }
         .Filename(i, s) if i < m.drafts.len() => m.drafts[i].name = move s
         .Remember(i, b) if i < m.drafts.len() => m.drafts[i].remember = b
-        .Drop(i) if m.drafts.len() > 1 => { let _ = m.drafts.try_remove(i) }
-        .Append if m.drafts.len() < 64 => m.draft("")
+        .Drop(i) if m.drafts.len() > 1 => {
+            let _ = m.drafts.try_remove(i)
+            m.options = .None
+            if m.batch_first >= m.drafts.len() { m.batch_first -= 2 }
+        }
+        .Append if m.drafts.len() < 64 => {
+            m.batch_first = m.drafts.len() / 2 * 2
+            m.draft("")
+        }
         .Paste => m.paste = true
         .Pick => m.pick = true
         .Copy(path) => m.copy = move path
@@ -263,7 +332,7 @@ fn desktop(mut m: Model, window: ui.Window) needs { ui.WindowHost, ui.desktop.Ho
     }
     if m.pick {
         m.pick = false
-        let opts = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, prompt: .Some("Choose folder") }
+        let opts = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, directory: .Some(m.folder.clone()), prompt: .Some("Choose folder") }
         let picked = ui.desktop.open_files(opts) ?? { m.message = "Picker unavailable. Enter a local folder path."; return }
         if picked is .Some(paths) && paths.len() == 1 { m.folder = paths[0].clone() }
     }
@@ -274,6 +343,18 @@ fn desktop(mut m: Model, window: ui.Window) needs { ui.WindowHost, ui.desktop.Ho
     if m.copy != "" {
         m.message = if window.clipboard_write(m.copy) { "Path copied" } else { "Clipboard unavailable" }
         m.copy = ""
+    }
+    if m.token is .Some(i) {
+        m.token = .None
+        let text = window.clipboard_read() ?? ""
+        if i < m.drafts.len() && domain.bearer(text) {
+            m.drafts[i].bearer = move text
+            m.message = "Token attached for this attempt only. Clear your clipboard."
+        } else { m.message = "Copy a test bearer token without spaces or line breaks." }
+    }
+    if m.importing {
+        m.importing = false
+        if window.clipboard_read() is .Some(text) { m.import_document(text) }
     }
     if m.paste {
         m.paste = false
@@ -308,7 +389,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.St
                         runner.invalidate(.Main)
                     }
                 }
-                if (m.scroll != 0.0 || m.pick || m.paste || m.copy != "" || m.reveal != "" || m.announce != "") &&
+                if (m.scroll != 0.0 || m.pick || m.paste || m.importing || m.token is .Some(_) || m.copy != "" || m.reveal != "" || m.announce != "") &&
                     runner.find_slot(.Main) is .Some(i) {
                     let leased = runner.take_slot(i)
                     if move leased is .Some(slot) {

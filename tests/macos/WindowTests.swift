@@ -121,6 +121,105 @@ final class WindowTests: XCTestCase {
     }
 
     @MainActor
+    func testBatch() throws {
+        continueAfterFailure = false
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let app = XCUIApplication(url: project.appendingPathComponent("Manager.app"))
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 12) ||
+                      app.wait(for: .runningBackground, timeout: 3))
+        app.activate()
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        let origin = try String(contentsOf: project.appendingPathComponent("origin.txt"), encoding: .utf8)
+        func click(_ name: String) {
+            let button = window.buttons[name].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 12), "Missing button \(name)")
+            if !button.isHittable { window.typeKey(.pageDown, modifierFlags: []) }
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 4))
+            button.click()
+        }
+        func enter(_ name: String, _ value: String) {
+            let field = window.textFields[name]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.click()
+            field.typeKey("a", modifierFlags: .command)
+            field.typeText(value)
+            XCTAssertEqual(field.value as? String, value)
+        }
+
+        click("Add links")
+        let folder = try String(contentsOf: project.appendingPathComponent("folder.txt"), encoding: .utf8)
+        enter("Destination folder", folder)
+        click("Choose folder")
+        let picker = app.dialogs.firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        picker.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
+        enter("Link 1", origin + "/file")
+        click("Another link")
+        enter("Link 2", "invalid")
+        click("Review links")
+        XCTAssertFalse(window.buttons["Start downloads"].exists)
+        enter("Link 2", origin + "/hold")
+        click("Review links")
+        click("Start downloads")
+        click("Pause")
+        click("Cancel")
+        click("Delete partial data")
+        click("Keep partial")
+        click("Delete partial data")
+        click("Confirm deletion")
+        XCTAssertTrue(window.buttons["Delete partial data"].waitForNonExistence(timeout: 6))
+        click("download-1.bin")
+        click("Reveal file")
+        let finder = XCUIApplication(bundleIdentifier: "com.apple.finder")
+        XCTAssertTrue(finder.wait(for: .runningForeground, timeout: 6))
+        // Constrain the query to the disposable fixture's uniquely named folder.
+        let revealed = finder.windows["Downfyn Batch"]
+        XCTAssertTrue(revealed.waitForExistence(timeout: 6))
+        revealed.typeKey("w", modifierFlags: .command)
+        app.activate()
+        window.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
+    }
+
+    @MainActor
+    func testIntegrity() throws {
+        continueAfterFailure = false
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let app = XCUIApplication(url: project.appendingPathComponent("Manager.app"))
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 12) ||
+                      app.wait(for: .runningBackground, timeout: 3))
+        app.activate()
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        let origin = try String(contentsOf: project.appendingPathComponent("origin.txt"), encoding: .utf8)
+        func enter(_ name: String, _ value: String) {
+            let field = window.textFields[name]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            field.click()
+            field.typeKey("a", modifierFlags: .command)
+            field.typeText(value)
+            XCTAssertEqual(field.value as? String, value)
+        }
+        window.buttons["Add links"].click()
+        enter("Link 1", origin + "/interrupt")
+        window.buttons["Options"].click()
+        enter("Fallback mirror (memory only)", origin + "/file")
+        window.buttons["Hide options"].click()
+        window.buttons["Review links"].click()
+        XCTAssertFalse(window.buttons["Start downloads"].exists)
+        window.buttons["Options"].click()
+        enter("Expected SHA-256", "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938")
+        window.buttons["Hide options"].click()
+        window.buttons["Review links"].click()
+        window.buttons["Start downloads"].click()
+        XCTAssertTrue(window.buttons["Reveal file"].waitForExistence(timeout: 20))
+        window.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
+    }
+
+    @MainActor
     func testManager() throws {
         continueAfterFailure = false
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -194,7 +293,7 @@ final class WindowTests: XCTestCase {
         try XCTSkipUnless(FileManager.default.fileExists(atPath: marker.path),
                           "Requires both the retained baseline and the current DMG")
         let path = try String(contentsOf: marker, encoding: .utf8)
-        for version in 0...1 {
+        for version in 0...2 {
             let bundle = URL(fileURLWithPath: path)
             let installed = bundle.deletingLastPathComponent().appendingPathComponent("installed\(version)")
             let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in

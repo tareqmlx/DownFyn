@@ -6,16 +6,20 @@ $Recipe = Join-Path $Stage 'internal.iss'
 AppId=DownfynInternal
 AppName=Downfyn
 AppVersion=$Version
+VersionInfoVersion=$Version.0
+SetupIconFile=runtime\Downfyn.ico
+CloseApplications=yes
+RestartApplications=no
 DefaultDirName={localappdata}\Programs\Downfyn
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 OutputDir=$([System.IO.Path]::GetDirectoryName($Out))
 OutputBaseFilename=$([System.IO.Path]::GetFileNameWithoutExtension($Out))
-UninstallDisplayIcon={app}\Downfyn.exe
+UninstallDisplayIcon={app}\Downfyn.ico
 [Files]
 Source: "runtime\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 [Icons]
-Name: "{autoprograms}\Downfyn"; Filename: "{app}\Downfyn.exe"
+Name: "{autoprograms}\Downfyn"; Filename: "{app}\Downfyn.exe"; IconFilename: "{app}\Downfyn.ico"
 "@ | Set-Content -Encoding utf8 $Recipe
 $Cert = New-SelfSignedCertificate -Subject 'CN=Downfyn internal test' -Type CodeSigningCert -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable
 try {

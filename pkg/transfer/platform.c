@@ -13,6 +13,7 @@
 #include <mach-o/dyld.h>
 #include <sys/xattr.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CoreFoundation/CoreFoundation.h>
 #else
 #include <openssl/evp.h>
 #include <sys/random.h>
@@ -229,14 +230,30 @@ static int policy(int fd) {
     return !fchmod(fd, 0600) && !fstat(fd, &st) && !(st.st_mode & 0177) && !fsync(fd);
 }
 
+// Check the policy again on both sides of the move. A digest alone cannot
+// detect a stripped quarantine attribute or a changed executable bit.
+static int protected_file(int fd, const struct stat *st) {
+    if ((st->st_mode & 07777) != 0600) return 0;
+#ifdef __APPLE__
+    char tag[128];
+    ssize_t len = fgetxattr(fd, "com.apple.quarantine", tag, sizeof tag, 0, 0);
+    if (len < 15 || len >= (ssize_t)sizeof tag || memcmp(tag, "0081;", 5)) return 0;
+    tag[len] = 0;
+    size_t digits = strspn(tag + 5, "0123456789abcdef");
+    if (!digits || 5 + digits + 9 != (size_t)len || strcmp(tag + 5 + digits, ";Downfyn;")) return 0;
+#endif
+    return 1;
+}
+
 static int stamp(int dir, const char *name, int scan, char *out, uint64_t *size) {
     int fd = openat(dir, name, O_RDONLY|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW);
     if (fd < 0) return 0;
     struct stat st, after;
     char before[65], sum[65];
     int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_uid == geteuid() &&
-        (!scan || (digest(fd, before) && policy(fd) && lseek(fd, 0, SEEK_SET) == 0)) &&
-        digest(fd, sum) && (!scan || !strcmp(before, sum)) &&
+        (scan != 2 || protected_file(fd, &st)) &&
+        (scan != 1 || (digest(fd, before) && policy(fd) && lseek(fd, 0, SEEK_SET) == 0)) &&
+        digest(fd, sum) && (scan != 1 || !strcmp(before, sum)) &&
         !fstatat(dir, name, &after, AT_SYMLINK_NOFOLLOW) && st.st_dev == after.st_dev &&
         st.st_ino == after.st_ino && st.st_size == after.st_size && after.st_nlink == 1;
     close(fd);
@@ -267,6 +284,15 @@ static int files(int op, char **a, uint64_t expected, char *out) {
              (unsigned long long)parent.st_ino, (unsigned long long)child.st_ino);
     if (op == 10) { strcpy(out, identity); ok = 1; goto done; }
     if (strcmp(id, identity)) goto done;
+    if (op == 20) {
+        // Only rmdir on the verified, empty attempt. Never recurse.
+        ok = !unlinkat(dest, sub, AT_REMOVEDIR);
+        goto done;
+    }
+    if (op == 21) {
+        ok = !fstatvfs(stage, &space) && space.f_bavail && !faccessat(stage, ".", W_OK, 0);
+        goto done;
+    }
     if (op == 12 || op == 19) {
         // A completed deletion needs no write access or free space.
         if (op == 12 && (fstatvfs(stage, &space) || !space.f_bavail || faccessat(stage, ".", W_OK, 0))) goto done;
@@ -276,13 +302,13 @@ static int files(int op, char **a, uint64_t expected, char *out) {
     }
     if (op == 16) {
         ok = fstatat(stage, "payload", &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT &&
-            stamp(dest, name, 0, payload, &size) && size == expected && !strcmp(payload, proof);
+            stamp(dest, name, 2, payload, &size) && size == expected && !strcmp(payload, proof);
         goto done;
     }
-    if (!stamp(stage, "payload", op == 14, payload, &size)) goto done;
+    if (!stamp(stage, "payload", op == 14 ? 1 : op == 15 ? 2 : 0, payload, &size)) goto done;
     if (op == 13 || op == 17 || op == 18) {
         if (!stamp(stage, "payload.aria2", 0, control, &aux)) {
-            if (errno != ENOENT || op == 18) goto done;
+            if (op == 18 || !fstatat(stage, "payload.aria2", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) goto done;
             strcpy(control, "-");
         }
         sprintf(out, "%s/%s", payload, control);
@@ -345,6 +371,22 @@ static int32_t host_operation(int32_t op, const char *input, size_t n, uint64_t 
         case 9: {
             wchar_t dir[MAX_PATH];
             if (!GetWindowsDirectoryW(dir, MAX_PATH) || !utf8(dir, out)) return 0;
+            break;
+        }
+#endif
+#ifdef __APPLE__
+        case 22: {
+            // APFS may alias canonically equivalent names before either exists.
+            CFStringRef name = CFStringCreateWithCString(NULL, buf, kCFStringEncodingUTF8);
+            if (!name) return 0;
+            CFMutableStringRef key = CFStringCreateMutableCopy(NULL, 0, name);
+            CFRelease(name);
+            if (!key) return 0;
+            CFStringNormalize(key, kCFStringNormalizationFormC);
+            CFStringLowercase(key, NULL);
+            int ok = CFStringGetCString(key, out, cap, kCFStringEncodingUTF8);
+            CFRelease(key);
+            if (!ok) return 0;
             break;
         }
 #endif

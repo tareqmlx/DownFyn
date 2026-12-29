@@ -67,11 +67,22 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
         v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
             button(mut v, "paste", "Paste links", .Paste)
             button(mut v, "append", "Another link", .Append)
+            if m.drafts.len() == 1 && m.drafts[0].url == "" {
+                button(mut v, "metalink", "Paste Metalink", .Import)
+            }
             v.space()
             v.label("One link per line")
         }
     } else { v.label("Save to ${m.folder}") }
-    for i in 0..m.drafts.len() {
+    let end = if m.batch_first + 2 < m.drafts.len() { m.batch_first + 2 } else { m.drafts.len() }
+    if m.drafts.len() > 2 {
+        v.row("batch", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if m.batch_first > 0 { button(mut v, "prev", "Previous links", .PageBy(false)) }
+            v.label("Links ${m.batch_first+1}–${end} of ${m.drafts.len()}")
+            if end < m.drafts.len() { button(mut v, "next", "Next links", .PageBy(true)) }
+        }
+    }
+    for i in m.batch_first..end {
         let d = m.drafts[i].clone()
         v.col_ix(i, ui.Box { gap: 10.0, style: st.panel }) { mut v =>
             if review {
@@ -79,6 +90,9 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
                 let consent = if d.remember { "Remember full link" } else { "Memory only" }
                 let scheme = if d.url.starts_with("https:") { "HTTPS" } else { "HTTP" }
                 v.label("${scheme}  ·  ${consent}")
+                if d.mirror != "" { v.label("One fallback mirror · Memory only") }
+                if d.bearer != "" { v.label("HTTPS bearer token · First request only, never forwarded") }
+                if d.checksum != "" { v.label("SHA-256  ${d.checksum}") }
             } else {
                 v.row("source", ui.Box { gap: 8.0 }) { mut v =>
                     v.field("url", "Link ${i+1}", d.url, ui.FieldSpec { style: st.field }, |move s| .Link(i, move s))
@@ -86,15 +100,30 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
                 }
                 v.row("output", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                     v.field("name", "Filename ${i+1}", d.name, ui.FieldSpec { style: st.field }, |move s| .Filename(i, move s))
-                    v.toggle_on("remember", "Remember link", d.remember, |b| .Remember(i, b))
+                    if d.bearer == "" { v.toggle_on("remember", "Remember link", d.remember, |b| .Remember(i, b)) }
+                    button(mut v, "options", if m.options == .Some(i) { "Hide options" } else { "Options" }, .Options(i))
                 }
+                if m.options == .Some(i) {
+                    v.field("checksum", "Expected SHA-256", d.checksum, ui.FieldSpec { style: st.field }, |move s| .Checksum(i, move s))
+                    if d.bearer == "" {
+                        v.field("mirror", "Fallback mirror (memory only)", d.mirror, ui.FieldSpec { style: st.field }, |move s| .Mirror(i, move s))
+                        v.text("hint", "Use a trusted SHA-256 for both copies. Verify the hash before starting.", st.muted)
+                    }
+                    if !d.imported && d.mirror == "" && !d.remember && d.url.starts_with("https://") {
+                        button(mut v, "token", if d.bearer == "" { "Paste test bearer token" } else { "Remove token" }, .Token(i))
+                    }
+                }
+                if d.bearer != "" { v.label("Token attached · Editing the link removes it") }
                 if d.url != "" && m.problem(i) != "" { v.label(m.problem(i)) }
             }
         }
     }
     if review { v.label("A resume or retry can mix versions if a server changes a file without changing its size.") }
     v.row("submit", ui.Box { gap: 10.0 }) { mut v =>
-        if review {
+        if review && end < m.drafts.len() {
+            primary(mut v, "more", "Continue review", .PageBy(true))
+            button(mut v, "back", "Edit links", .Back)
+        } else if review {
             primary(mut v, "start", "Start downloads", .Submit(false))
             button(mut v, "paused", "Add paused", .Submit(true))
             button(mut v, "back", "Edit links", .Back)
@@ -115,6 +144,8 @@ fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
         let memory = if j.original != "" { "Remembered" } else { "Link not saved" }
         v.text("meta", "${j.label}   ·   ${memory}   ·   ${metrics(j)}", st.muted)
         if j.total != 0 { ui.kit.progress_bar(mut v, "progress", j.bytes.to_f32() / j.total.to_f32(), 0.0, .Dark) }
+        if j.group is .Some(group) { v.label("Metalink import #${group}") }
+        if j.expected is .Some(hash) { v.label("SHA-256  ${hash}") }
         if j.note != "" { v.label(j.note) }
         if j.state == .Completed { v.label(j.path()) }
         if j.state is .Failed | .Interrupted | .NeedsSource || j.unverified() {
@@ -213,6 +244,13 @@ fn settings(m: Model, st: Styles, mut v: ui.View<Msg>) {
         v.text("policy", "One connection per file. Files are never split across servers.", st.muted)
         v.toggle("motion", "Reduce motion", m.reduced, |b| .Motion(b))
         primary(mut v, "save", "Save settings", .Save)
+    }
+    v.col("capabilities", ui.Box { style: st.panel, gap: 9.0 }) { mut v =>
+        v.text("title", "Available in this build", st.heading)
+        v.label("Local HTTP(S) fixtures · SHA-256 · Fallback mirror · Metalink 4 · Test HTTPS tokens")
+        v.text("scope", "External sites, FTP and SFTP await transport and identity checks.", st.muted)
+        v.text("peers", "Peer sharing and magnets are disabled. This helper polls for updates without WebSockets.", st.muted)
+        v.text("local", "Local control only. Quit stops transfers. Install updates manually.", st.muted)
     }
 }
 

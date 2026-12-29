@@ -76,13 +76,23 @@ fn Rpc.limits(mut r: Rpc, limits: Limits) -> bool needs { Native } {
     result.as_str() == .Some("OK")
 }
 
-fn Rpc.add(mut r: Rpc, j: Record, url: str, resume: bool) -> Status needs { Native } fails { domain.Failure } {
-    if !domain.fixture(url) || !domain.valid_gid(j.gid) || j.session != r.session ||
+fn Rpc.add(mut r: Rpc, j: Record, src: Source, resume: bool) -> Status needs { Native } fails { domain.Failure } {
+    let check = Draft { url: src.url.clone(), name: j.name.clone(), checksum: j.expected.clone() ?? "",
+        mirror: src.mirror.clone(), bearer: src.bearer.clone(), remember: j.original != "", imported: j.group is .Some(_) }
+    if check.problem() != "" || !domain.valid_gid(j.gid) || j.session != r.session ||
         j.file(if resume { .Resume } else { .Empty }) == "" { fail domain.Failure.InvalidInput }
-    let uri = std.json.encode(url)
+    let uri = std.json.encode(src.url)
+    if src.mirror != "" { uri.push(",${std.json.encode(src.mirror)}") }
     let dir = std.json.encode(j.dir())
     let args = ",[${uri}],{\"dir\":${dir},\"out\":\"payload\",\"gid\":\"${j.gid}\",\"pause\":\"true\","
     args.push("\"allow-overwrite\":\"false\",\"auto-file-renaming\":\"false\",\"always-resume\":\"true\",")
+    if j.expected is .Some(hash) {
+        args.push("\"checksum\":\"sha-256=${hash}\",")
+    }
+    if src.bearer != "" {
+        let header = std.json.encode("Authorization: Bearer ${src.bearer}")
+        args.push("\"header\":[${header}],")
+    }
     args.push("\"max-download-limit\":\"${j.limit}K\",\"continue\":\"${resume}\"}")
     // The only retry after a lost add is a read for the original full GID.
     if (r.call("addUri", args) ?? std.json.Value.Null) is .Str { value: result } {

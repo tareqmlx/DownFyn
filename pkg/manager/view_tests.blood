@@ -48,3 +48,44 @@ test "an unverified publication can only be cancelled or started over" {
     for key in ["save", "delete", "resume"] { assert scene.rect_of(actions.child(key)) is .None }
     scene.close()
 }
+
+test "filter changes clear private edits and reorder follows the selected job across pages" {
+    let rows = Vec.new<transfer.Record>()
+    for i in 1..8u64 {
+        rows.push(transfer.Record { id: i, gid: "0000000000000001", name: "file-${i}", folder: "/folder", label: "HTTP" })
+    }
+    let m = Model { selected: 7, input: "private" }
+    receive(mut m, transfer.Update { rows: rows.clone() })
+    assert m.first == 5 && m.selected == 7
+    m.query = "file-2"
+    m.first = 0
+    m.choose_first()
+    assert m.selected == 2 && m.input == ""
+}
+
+test "search and redraw stay bounded with a large synthetic queue" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let m = Model { selected: 1 }
+        for i in 1..11001u64 {
+            let state: transfer.State = if i <= 10 { .Running } else if i <= 1000 { .Queued } else { .Completed }
+            m.data.rows.push(transfer.Record { id: i, gid: "0000000000000001", name: "file-${i}.bin",
+                folder: "/fixture", label: "HTTPS", state, bytes: 512, total: 1024, speed: 64 })
+        }
+        let host = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, 840.0, 680.0)
+        let samples = Vec.new<u64>()
+        for i in 0..41u64 {
+            let start = std.time.Timer.start()
+            m.filter = if i % 2 == 0 { .Active } else { .All }
+            m.query = if i % 2 == 0 { "" } else { "file-1" }
+            m.choose_first()
+            let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, { state, mut v => draw(.Main, state, mut v) })
+            if i > 0 { samples.push(start.elapsed_ns()) }
+            assert m.selected == 1
+        }
+        scene.close()
+        samples.sort()
+        std.sys.Stdio.eprintln("Headless search and redraw p95 ${samples[37] / 1000} microseconds")
+        assert samples[37] < 100000000
+    }
+}

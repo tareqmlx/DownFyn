@@ -133,6 +133,12 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.St
 
 fn replay(mode: str, first: transfer.Update, commands: std.sync.Channel<transfer.Request>,
           events: std.sync.Channel<transfer.Update>, origin: str, folder: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if mode == "concurrent" || mode == "live-change" || mode == "crash" {
+        return fault(mode, commands, events, origin, folder)
+    }
+    if mode == "integrity" || mode == "mirror-retry" || mode == "large" || mode == "import" || mode == "import-restart" || mode == "inspect" {
+        return exercise(mode, first, commands, events, origin, folder)
+    }
     if mode == "checkpoint" {
         let rows: Vec<transfer.Draft> = [transfer.Draft { url: "${origin}/slow", name: "resume.bin", remember: true },
                     transfer.Draft { url: "${origin}/hold", name: "forgotten.bin" }]
@@ -207,6 +213,121 @@ fn replay(mode: str, first: transfer.Update, commands: std.sync.Channel<transfer
                 }
                 return false
             }
+        }
+    }
+    false
+}
+
+fn exercise(mode: str, first: transfer.Update, commands: std.sync.Channel<transfer.Request>,
+            events: std.sync.Channel<transfer.Update>, origin: str, folder: str) -> bool needs { std.sys.Stdio } {
+    let good = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+    let batch = Vec.new<transfer.Draft>()
+    let current = first.clone()
+    if mode == "integrity" {
+        batch.push(transfer.Draft { name: "mirror.bin", url: "${origin}/interrupt", mirror: "${origin}/file", checksum: good.clone() })
+        batch.push(transfer.Draft { name: "reject.bin", url: "${origin}/unknown", checksum: "0000000000000000000000000000000000000000000000000000000000000000" })
+        batch.push(transfer.Draft { name: "empty.bin", url: "${origin}/empty" })
+        batch.push(transfer.Draft { name: "auth.bin", url: "${origin}/private", bearer: "fixture-only", checksum: good.clone() })
+    } else if mode == "mirror-retry" {
+        let d = transfer.Draft { name: "retry.bin", url: "${origin}/interrupt", mirror: "${origin}/file", checksum: good.clone() }
+        let held = send(commands, events, .Add([d], folder.clone(), true), .None) ?? return false
+        if held.rows.len() != 1 || held.rows[0].state != .Paused { return false }
+        current = send(commands, events, .StartOver(""), .Some(held.rows[0].clone())) ?? return false
+        if current.rows.len() != 1 || current.rows[0].gid == held.rows[0].gid ||
+            current.rows[0].id != held.rows[0].id || current.rows[0].expected != .Some(good.clone()) { return false }
+    } else if mode == "large" {
+        batch.push(transfer.Draft { name: "large.bin", url: "${origin}/large" })
+    } else if mode == "import" {
+        let root = "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">"
+        let hash = "<hash type=\"sha-256\">${good}</hash>"
+        let one = "<file name=\"first.bin\">${hash}<url>${origin}/file</url></file>"
+        let two = "<file name=\"second.bin\">${hash}<url>${origin}/unknown</url></file>"
+        batch = transfer.metalink("${root}${one}${two}</metalink>") ?? return false
+        for i in 0..batch.len() { batch[i].remember = true }
+        let paused = send(commands, events, .Add(batch, folder.clone(), true), .None) ?? return false
+        return paused.rows.len() == 2 && paused.rows[0].group == .Some(1) && paused.rows[1].group == .Some(1)
+    } else if mode == "import-restart" {
+        if first.rows.len() != 2 { return false }
+        for j in first.rows {
+            if j.state != .Interrupted || j.group != .Some(1) || j.expected != .Some(good.clone()) { return false }
+            current = send(commands, events, .StartOver(""), .Some(j.clone())) ?? return false
+        }
+    } else if mode == "inspect" {
+        return first.rows.len() > 0
+    } else { return false }
+    if batch.len() > 0 {
+        current = send(commands, events, .Add(batch, folder.clone(), false), .None) ?? return false
+    }
+    for _ in 0..200u64 {
+        let done = true
+        for row in current.rows {
+            if row.live() { done = false; continue }
+            if row.name == "reject.bin" {
+                if !(row.state == .Failed || row.unverified()) { return false }
+            } else if row.state != .Completed {
+                std.sys.Stdio.eprintln("Expected completion of ${row.name} · ${row.note}")
+                return false
+            }
+        }
+        if done { return true }
+        current = next(events, false) ?? return false
+    }
+    false
+}
+
+fn fault(mode: str, commands: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>,
+         origin: str, folder: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if mode == "concurrent" {
+        let _ = send(commands, events, .Limits(transfer.Limits { jobs: 10 }), .None) ?? return false
+        let batch = Vec.new<transfer.Draft>()
+        for i in 0..10u64 {
+            batch.push(transfer.Draft { url: "${origin}/slow-${i}", name: "job-${i}.bin" })
+        }
+        let started = send(commands, events, .Add(batch, folder.clone(), false), .None) ?? return false
+        if started.rows.len() != 10 { return false }
+        let tick = std.time.Timer.start()
+        let max = 0u64
+        let active = false
+        for _ in 0..16u64 {
+            let e = next(events, false) ?? return false
+            let elapsed = tick.elapsed_ms()
+            tick = std.time.Timer.start()
+            let running = 0u64
+            let finished = 0u64
+            for j in e.rows {
+                if j.state == .Running && j.bytes > 0 { running += 1 }
+                if j.state == .Completed { finished += 1 }
+            }
+            if running == 10 { active = true }
+            if elapsed > max { max = elapsed }
+            if finished == 10 {
+                std.sys.Stdio.eprintln("Maximum worker snapshot interval ${max} ms")
+                return active && max < 2000
+            }
+        }
+        return false
+    }
+    let row = transfer.Draft { url: "${origin}/hold", name: "held.bin" }
+    let started = send(commands, events, .Add([row], folder.clone(), false), .None) ?? return false
+    if started.rows.len() != 1 { return false }
+    let job = started.rows[0].clone()
+    if mode == "live-change" {
+        std.time.sleep(std.time.millis(1200))
+        let paused = send(commands, events, .Pause, .Some(job.clone())) ?? return false
+        if paused.rows[0].bytes == 0 { return false }
+        let fresh = send(commands, events, .StartOver(""), .Some(job.clone())) ?? return false
+        if fresh.partials.len() != 1 || fresh.rows[0].gid == job.gid { return false }
+        for _ in 0..12u64 {
+            let done = next(events, false) ?? return false
+            if done.rows[0].state == .Completed { return true }
+        }
+        return false
+    }
+    // The controller terminates either the test driver or its verified child.
+    for _ in 0..20u64 {
+        let .Ok(e) = events.recv_timeout(15000000000) else { return false }
+        if e.status == "Ready" && e.rows.len() == 1 && e.rows[0].state == .Interrupted {
+            return e.rows[0].gid == job.gid && e.rows[0].id == job.id
         }
     }
     false

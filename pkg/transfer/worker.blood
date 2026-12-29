@@ -3,6 +3,7 @@ namespace transfer
 priv fn Queue.event(q: Queue, status: str, ack: bool, accepted: bool) -> Update {
     let e = Update { status: status.clone(), rows: q.book.jobs.clone(), partials: q.book.archives.clone(),
         notice: q.notice.clone(), folder: q.book.folder.clone(), limits: q.book.limits, acknowledged: ack, accepted }
+    for i in 0..e.partials.len() { e.partials[i].original = "" }
     for i in 0..e.rows.len() {
         // Consent is visible to the UI. The worker retains the actual link.
         if e.rows[i].original != "" { e.rows[i].original = "remembered" }
@@ -30,6 +31,7 @@ fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, ev
                         err => { missed = 1; q.notice = if err == .Timeout { "Request timed out. Checking status." } else { "Checking transfer status. Wait before retrying." } }
                     }
                 }
+                q.trim_history()?
                 if q.notice == "" { q.notice = if ok { "Changes applied" } else { "Check the selection, link or destination and try again." } }
                 let status = if missed == 0 { "Ready" } else { "Reconnecting" }
                 if events.send(q.event(status, true, ok)) is .Err(_) { break }
@@ -37,7 +39,12 @@ fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, ev
             .Err(.Timeout) => {
                 let ok = false
                 if missed == 0 || r.identify() {
-                    try { q.refresh(mut r)?; ok = true } catch {
+                    try {
+                        if missed != 0 && !r.limits(q.book.limits) { fail domain.Failure.Offline }
+                        q.refresh(mut r)?
+                        q.trim_history()?
+                        ok = true
+                    } catch {
                         domain.Failure.Disk => fail domain.Failure.Disk
                         err => { if err == .StaleSession { fail err }; ok = false }
                     }
@@ -65,7 +72,9 @@ fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, ev
 
 fn Queue.checkpoint(mut q: Queue, clean: bool) needs { Native, sql.Db } fails { domain.Failure } {
     for i in 0..q.book.jobs.len() {
-        if q.book.jobs[i].live() {
+        // A paused checkpoint was observed when the engine stopped writing.
+        // Never bless a later substitution when the app closes.
+        if q.book.jobs[i].live() && q.book.jobs[i].state != .Paused {
             let proof = q.book.jobs[i].file(.Checkpoint)
             q.book.jobs[i].proof = move proof
         }

@@ -46,7 +46,8 @@ stage_checklist()
 upgrade = Upgrade() if selected in ("WindowTests", "testInstalledUpgrade") else None
 with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as runner:
     proof = None
-    manager = None
+    managers = {}
+    workflows = ("testBatch", "testManager", "testIntegrity")
     close_checked = False
     resize = None
     try:
@@ -56,8 +57,9 @@ with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.ST
                 continue
             if "testInstalledUpgrade" in line and upgrade:
                 upgrade.start()
-            elif "testManager" in line and manager is None:
-                manager = Manager()
+            elif workflow := next((name for name in workflows if name in line), None):
+                if workflow not in managers:
+                    managers[workflow] = Manager(workflow)
             elif "testCloseWhilePending" in line and not close_checked:
                 pending_close()
                 close_checked = True
@@ -70,10 +72,11 @@ with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.ST
                 resize = subprocess.Popen([program], stdin=subprocess.DEVNULL)
         if upgrade and upgrade.check:
             upgrade.check.result()
-        if not runner.wait() and manager:
-            manager.verify()
+        if not runner.wait():
+            for manager in managers.values():
+                manager.verify()
         if (runner.wait()
-                or (selected in ("WindowTests", "testManager") and manager is None)
+                or any(selected in ("WindowTests", name) and name not in managers for name in workflows)
                 or (selected in ("WindowTests", "testCloseWhilePending") and not close_checked)
                 or (selected in ("WindowTests", "testResizeAndScroll") and (resize is None or resize.wait(timeout=6)))
                 or (selected in ("WindowTests", "testDownload") and (proof is None or proof.wait(timeout=12)))):
@@ -81,7 +84,7 @@ with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.ST
     finally:
         if upgrade:
             upgrade.close()
-        if manager:
+        for manager in managers.values():
             manager.close()
         if resize and resize.poll() is None:
             resize.kill()

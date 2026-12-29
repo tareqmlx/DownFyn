@@ -71,7 +71,8 @@ fn Rpc.identify(mut r: Rpc) -> bool needs { Native } {
     let features = v.get("enabledFeatures") ?? return false
     let info = r.call("getSessionInfo", "") ?? return false
     let session = field(info, "sessionId")
-    if field(v, "version") != "1.37.0" || features.len() != 2 ||
+    if field(v, "version") != "1.37.0" || field(v, "downfynPolicy") != "loopback-no-cookie-v1" ||
+        features.len() != 2 ||
         !features.encode().contains("\"HTTPS\"") || !features.encode().contains("\"Message Digest\"") ||
         session.len() != 40 || (r.session != "" && r.session != session) { return false }
     for i in 0..session.len() {

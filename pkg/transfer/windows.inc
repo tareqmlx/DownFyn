@@ -27,6 +27,7 @@ static int random_bytes(unsigned char *s, size_t n) {
     return !BCryptGenRandom(NULL, s, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 }
 static int child_path(wchar_t *out, const wchar_t *base, const wchar_t *leaf) {
+    if (wcslen(base) + 1 + wcslen(leaf) >= MAX_PATH) return 0;
     return swprintf_s(out, MAX_PATH, L"%ls\\%ls", base, leaf) > 0;
 }
 
@@ -74,8 +75,8 @@ static int unlinkat(int unused, const char *name, int flags) {
 
 static int acquire(void) {
     wchar_t home[MAX_PATH], path[MAX_PATH];
-    if (owner != INVALID_HANDLE_VALUE ||
-        !GetEnvironmentVariableW(L"LOCALAPPDATA", home, MAX_PATH) || !local_dir(home) ||
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", home, MAX_PATH);
+    if (owner != INVALID_HANDLE_VALUE || !len || len >= MAX_PATH || !local_dir(home) ||
         !child_path(profile_w, home, L"Downfyn") || !create_private(profile_w, 1) ||
         !utf8(profile_w, profile) || !child_path(path, profile_w, L"owner")) return 0;
     owner = CreateFileW(path, GENERIC_READ|GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
@@ -198,7 +199,16 @@ static int files(int op, char **a, uint64_t expected, char *out) {
     int ok = 0;
     if (op == 10) { strcpy(out, id); ok = 1; goto done; }
     if (strcmp(id, a[3])) goto done;
-    if (op == 12 || op == 19) { ok = absent(file) && absent(control); goto done; }
+    if (op == 20) {
+        CloseHandle(dir);
+        return RemoveDirectoryW(stage);
+    }
+    if (op == 12 || op == 19 || op == 21) {
+        ULARGE_INTEGER available;
+        ok = (op == 19 || (GetDiskFreeSpaceExW(stage, &available, NULL, NULL) && available.QuadPart)) &&
+             (op == 21 || (absent(file) && absent(control)));
+        goto done;
+    }
     f = open_checked(op == 16 ? final : file, (op == 17 || op == 15) ? DELETE : 0, 0, proof, &size);
     if (f == INVALID_HANDLE_VALUE) goto done;
     if (op == 13 || op == 17 || op == 18) {

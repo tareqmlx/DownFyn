@@ -41,3 +41,24 @@ pub fn fixture(url: str) -> bool {
     let port = parsed.port ?? return false
     authority == "127.0.0.1:${port}" && url.starts_with("${scheme}://")
 }
+
+pub fn sha256_hex(value: str) -> bool {
+    if value.len() != 64 { return false }
+    let digest = std.text.lower(value)
+    for i in 0..digest.len() {
+        let c = digest.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+// RFC 6750 b64token alphabet, without padding. Never accept header syntax.
+pub fn bearer(value: str) -> bool {
+    if value.len() == 0 || value.len() > 2048 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 ||
+            c == 45 || c == 46 || c == 95 || c == 126 || c == 43 || c == 47) { return false }
+    }
+    true
+}

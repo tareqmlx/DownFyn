@@ -1,6 +1,6 @@
 # Desktop qualification · 29 December 2026
 
-[Integrated app implementation and checks](desktop.md) · [Mac test results](evidence/macos-manager.md)
+[Integrated app implementation and checks](desktop.md) · [0.8.0 Mac checks](evidence/macos-candidate.md) · [Earlier Mac results](evidence/macos-manager.md)
 
 The matrix below records the earlier feasibility proof. Its hashes, counts and source inventory apply to that build only.
 

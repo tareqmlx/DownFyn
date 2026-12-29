@@ -3,7 +3,7 @@
 Downfyn's original application, tests and tooling are MIT licensed. See [LICENSE](LICENSE). The proof runs a separately built aria2c over its documented JSON-RPC interface. Its source, the change in engine/redirect.patch and its executable are outside the application MIT grant.
 
 - Blood 0.0.25 is MIT licensed. Retain its license, third-party notices and Unicode license.
-- aria2 1.37.0 includes GPL-2.0-or-later source. The Downfyn change to Request.cc dated 2026-12-28 rejects non-HTTP(S), credential-bearing and downgrade redirects before connection. Its additions use GPL-2.0-or-later with the same OpenSSL exception as that file. For the linked helper build use GPLv3 under the later-version option. Include GPLv3, upstream COPYING, AUTHORS, LICENSE.OpenSSL and the corresponding helper source archive.
+- aria2 1.37.0 includes GPL-2.0-or-later source. The Downfyn patch to Request.cc rejects external, non-HTTP(S), credential-bearing and downgrade redirects before connection. The 2026-12-29 changes to HttpRequestCommand.cc, HttpResponseCommand.cc and RpcMethodImpl.cc restrict request headers, disable cookie storage and report the applied policy. Additions retain the corresponding upstream file terms. For the linked helper build use GPLv3 under the later-version option. Include GPLv3, upstream COPYING, AUTHORS, LICENSE.OpenSSL and the corresponding helper source archive.
 - OpenSSL 3.5.10 uses Apache-2.0. Retain its license. Do not assume an exception referring to the legacy OpenSSL license covers this version.
 - Linux includes wgpu-native v29.0.1.1 under its MIT option. Audit transitive native notices before public release.
 
