@@ -258,9 +258,43 @@ final class WindowTests: XCTestCase {
         click("Clear finished history")
         XCTAssertTrue(window.buttons["download-1.bin"].waitForNonExistence(timeout: 5))
 
+        // Sample the queue's outer margin, outside the smaller Settings window.
+        func queueIsLight() throws -> Bool {
+            let image = try XCTUnwrap(NSBitmapImageRep(data: app.windows["Downfyn"].screenshot().pngRepresentation))
+            let pixel = try XCTUnwrap(image.colorAt(x: image.pixelsWide / 16, y: image.pixelsHigh / 2))
+            return try XCTUnwrap(pixel.usingColorSpace(.sRGB)).brightnessComponent > 0.5
+        }
+        let systemLight = try queueIsLight()
         click("Settings")
-        click("Save settings")
-        XCTAssertTrue(window.buttons["Save settings"].waitForNonExistence(timeout: 5))
+        let settings = app.windows["Settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5), app.debugDescription)
+        for name in ["Light", "Dark", "System"] {
+            let mode = settings.buttons[name]
+            XCTAssertTrue(mode.waitForExistence(timeout: 3), settings.debugDescription)
+            mode.click()
+            XCTAssertTrue(mode.wait(for: \.isSelected, toEqual: true, timeout: 3), settings.debugDescription)
+            XCTAssertEqual(try queueIsLight(), name == "System" ? systemLight : name == "Light")
+        }
+        let speed = settings.textFields["Bandwidth limit"]
+        XCTAssertTrue(speed.waitForExistence(timeout: 3))
+        speed.click()
+        speed.typeKey("a", modifierFlags: .command)
+        speed.typeText("1048577")
+        speed.typeKey(.return, modifierFlags: [])
+        let error = settings.staticTexts["Enter a whole number from 0 to 1,048,576 KiB/s."]
+        XCTAssertTrue(error.waitForExistence(timeout: 4))
+        speed.click()
+        speed.typeKey("a", modifierFlags: .command)
+        speed.typeText("4096")
+        speed.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(error.waitForNonExistence(timeout: 4))
+        settings.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(settings.waitForNonExistence(timeout: 4))
+        window.typeKey(",", modifierFlags: .command)
+        XCTAssertTrue(settings.waitForExistence(timeout: 4))
+        XCTAssertEqual(speed.value as? String, "4096")
+        settings.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(settings.waitForNonExistence(timeout: 4))
         window.typeKey("n", modifierFlags: .command)
         XCTAssertTrue(link.waitForExistence(timeout: 5))
         link.click()

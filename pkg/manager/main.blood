@@ -1,8 +1,11 @@
 namespace manager
 
-extern service Menu {
+extern service Desktop {
     @target(os = "macos")
     fn action() -> i32 = "df_menu"
+    @target(os = "macos")
+    fn settings(show: i32, ready: i32, mut values: [u64]) -> i32 = "df_settings"
+    fn light() -> i32 = "df_light"
 }
 
 @derive(Copy, Eq) enum Window { Main }
@@ -13,10 +16,10 @@ enum Msg {
     Link(u64, str), Filename(u64, str), Remember(u64, bool), Append, Drop(u64),
     Options(u64), Mirror(u64, str), Checksum(u64, str), Token(u64), Import, Paste, Pick, Folder(str), Search(str), Replacement(str), Rename(str),
     Copy(str), Reveal(str), Delete(str), Resume, Submit(bool), Send(transfer.Op),
-    Jobs(str), Speed(str), ItemSpeed(str), Save, ApplySpeed, Motion(bool)
+    Jobs(str), Speed(str), ItemSpeed(str), Save, ApplySpeed, Motion(bool), Appearance(Option<bool>), OpenSettings
 }
 
-@derive(Copy, Eq) enum Pending { Other, Pause, Resume, Rename, FileLimit, Add, Cancel, Restart, Delete, Save, Clear, Reconnect }
+@derive(Copy, Eq) enum Pending { Other, Pause, Resume, Rename, FileLimit, Add, Cancel, Restart, Delete, Save, Preferences, Clear, Reconnect }
 
 struct DraftError { index: u64, field: transfer.InputField, reason: str }
 
@@ -43,6 +46,12 @@ struct Model {
     jobs_edited: bool = false
     speed_edited: bool = false
     motion_edited: bool = false
+    appearance_edited: bool = false
+    light: Option<bool> = .None
+    system_light: bool = false
+    poll_desktop: bool = false
+    open_settings: bool = false
+    settings_failed: bool = false
     item_edited: bool = false
     operation: Pending = .Other
     resume_gid: str = ""
@@ -83,8 +92,13 @@ struct Model {
     scroll: f32 = 0.0
 }
 
+fn Model.theme(m: Model) -> ui.tokens.Theme {
+    if m.light ?? m.system_light { .Light } else { .Dark }
+}
+
 fn shell(m: Model, mut sh: ui.app.Shell<Window, Msg>) {
     let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 840.0, h: 680.0 }, close: .Ask, min: .Some(ui.app.Size { w: 720.0, h: 450.0 }) } }
+    spec.theme = m.theme()
     spec.motion = if m.reduced { .Instant } else { .Full }
     spec.capacity = 1024
     sh.window_with(.Main, "Downfyn", spec)
@@ -423,6 +437,7 @@ fn receive(mut m: Model, move data: transfer.Update) {
         m.initialized = true
         if !m.folder_edited && data.folder != "" { m.folder = data.folder.clone() }
         if !m.motion_edited { m.reduced = data.limits.reduced ?? true }
+        if !(std.os.target() is .MacOs) && !m.appearance_edited { m.light = data.limits.light }
         if !m.jobs_edited { m.jobs = "${data.limits.jobs}" }
         if !m.speed_edited { m.speed = "${data.limits.speed}" }
     }
@@ -430,8 +445,14 @@ fn receive(mut m: Model, move data: transfer.Update) {
         m.pending = false
         let success = data.accepted || data.notice == "Reconnected"
         let notice = if data.accepted && data.notice == "Changes applied" && m.result != "" { m.result.clone() } else { data.notice.clone() }
-        m.feedback(notice, !success)
-        m.waiting_for_engine = data.checking
+        if op == .Preferences {
+            m.settings_failed = !data.accepted
+            m.reduced = data.limits.reduced ?? true
+        }
+        if op != .Preferences || !success {
+            m.feedback(notice, !success)
+            m.waiting_for_engine = data.checking
+        }
         if added { m.clear_drafts() }
         if data.accepted {
             if same && m.page != .Quit { m.page = .Queue }
@@ -597,7 +618,7 @@ fn Model.show(mut m: Model, p: Page) {
     m.focus = match p {
         .Add => root.index(m.batch_first).child("source").child("url")
         .Queue => root.child("filters").child("search")
-        .Settings => root.child("limits").child("jobs")
+        .Settings => root.child("limits").child("concurrency").child("jobs")
         .Review => root.child("submit").child("back")
         _ => ui.Id.none()
     }
@@ -657,6 +678,7 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
         if m.submitting { return }
         m.deferred = .None
     }
+    if msg is .OpenSettings { m.open_preferences(); return }
     let root = ui.key("root")
     if !(msg is .Tick) {
         if !(msg is .Scroll(_)) { m.dismiss_refusal() }
@@ -671,6 +693,7 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
         .Speed(_) | .Back | .PageBy(_) { m.dismiss_error() }
     match move msg {
         .Tick => {
+            m.poll_desktop = true
             while events.try_recv() is .Ok(e) { receive(mut m, move e) }
             m.progress_ticks += 1
             if m.progress_ticks >= 40 {
@@ -780,19 +803,20 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
         .Jobs(s) => { m.jobs = move s; m.jobs_edited = true; m.pending_page = .None }
         .Speed(s) => { m.speed = move s; m.speed_edited = true; m.pending_page = .None }
         .ItemSpeed(s) => { m.item_speed = move s; m.item_edited = true }
+        .Appearance(light) => { m.light = light; m.appearance_edited = true; m.pending_page = .None }
         .Motion(v) => { m.reduced = v; m.motion_edited = true; m.pending_page = .None }
         .Save => {
             let jobs = std.num.parse_u64(m.jobs) ?? 0
             let speed = std.num.parse_u64(m.speed) ?? 1048577
             if jobs < 1 || jobs > 10 {
-                m.validation(root.child("limits").child("jobs"), "Choose between 1 and 10 simultaneous downloads.")
+                m.validation(root.child("limits").child("concurrency").child("jobs"), "Choose between 1 and 10 simultaneous downloads.")
                 return
             }
             if speed > 1048576 {
-                m.validation(root.child("limits").child("speed"), "Use 0 to 1,048,576 KiB/s. Zero means unlimited.")
+                m.validation(root.child("limits").child("rate").child("speed"), "Use 0 to 1,048,576 KiB/s. Zero means unlimited.")
                 return
             }
-            let limits = transfer.Limits { jobs, speed, reduced: .Some(m.reduced) }
+            let limits = transfer.Limits { jobs, speed, reduced: .Some(m.reduced), light: m.light }
             m.send(.Limits(limits), requests)
         }
         .ApplySpeed => {
@@ -820,6 +844,43 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
             m.send(move op, requests)
         }
         _ => {}
+    }
+}
+
+fn Model.open_preferences(mut m: Model) {
+    if m.confirming() { return }
+    if std.os.target() is .MacOs { m.open_settings = true }
+    else { m.show(.Settings) }
+}
+
+// A native preferences window can be open over any page. Its acknowledgement
+// must never navigate, clear validation or move focus in the main window.
+fn Model.save_preferences(mut m: Model, limits: transfer.Limits, requests: std.sync.Channel<transfer.Request>) {
+    if m.pending || m.data.status != "Ready" { return }
+    if requests.try_send(transfer.Request { op: .Limits(limits) }) is .Err(_) {
+        m.settings_failed = true
+        return
+    }
+    m.reduced = limits.reduced ?? true
+    m.pending = true
+    m.operation = .Preferences
+    m.pending_page = .None
+    m.settings_failed = false
+}
+
+// The native window exchanges three integers with the main thread. A busy
+// queue (0) holds edits until it is ready (1) or reports a failed save (2).
+fn sync_settings(mut m: Model, requests: std.sync.Channel<transfer.Request>) needs { Desktop } {
+    if std.os.target() is .MacOs {
+        let saved = m.data.limits
+        let values = [saved.jobs, saved.speed, if saved.reduced ?? true { 1u64 } else { 0u64 }]
+        let ready = if m.data.status != "Ready" { -1 } else if m.pending { 0 }
+            else if m.settings_failed { 2 } else { 1 }
+        let show = if m.page == .Quit { -1 } else if m.open_settings { 1 } else { 0 }
+        m.open_settings = false
+        if Desktop.settings(show, ready, mut values) != 0 {
+            m.save_preferences(transfer.Limits { jobs: values[0], speed: values[1], reduced: .Some(values[2] != 0) }, requests)
+        }
     }
 }
 
@@ -960,7 +1021,8 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.St
     defer std.sync.Channel.release(move requests)
     let events = std.sync.Channel.new<transfer.Update>(4)
     defer std.sync.Channel.release(move events)
-    provide { std.tasks.PoolTasks, transfer.Native, Menu, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, transfer.Portal } {
+    provide { std.tasks.PoolTasks, transfer.Native, Desktop, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, transfer.Portal } {
+        m.system_light = Desktop.light() != 0
         scope {
             let task = fork { transfer.worker(requests, events) }
             let runner = ui.app.Runner.open<Window, Msg>()
@@ -969,9 +1031,19 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.St
                 update(mut state, move msg, mut cmds, requests, events)
             }) {
                 if std.os.target() is .MacOs {
-                    let action = Menu.action()
-                    if action != 0 {
-                        m.show(match action { 1 => .Add, 2 => .Queue, _ => .Settings })
+                    let action = Desktop.action()
+                    if action == 3 { m.open_preferences() }
+                    else if action != 0 {
+                        m.show(if action == 1 { .Add } else { .Queue })
+                        runner.invalidate(.Main)
+                    }
+                    sync_settings(mut m, requests)
+                }
+                if m.poll_desktop {
+                    m.poll_desktop = false
+                    let light = Desktop.light() != 0
+                    if light != m.system_light {
+                        m.system_light = light
                         runner.invalidate(.Main)
                     }
                 }

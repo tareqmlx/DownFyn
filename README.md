@@ -10,6 +10,8 @@ Build from source using the steps below. The internal installer is under `.local
 
 Use **Add links** to paste one link per line. Review the filenames, folder and optional storage of each link. Choose **Start downloads** or **Add paused**. A remembered URL can contain secrets and is stored in the private profile. After quitting, a forgotten link needs a fresh transfer. Clearing history preserves downloaded files. **Options** accepts a trusted SHA-256 and one fallback mirror or a memory-only HTTPS test token. **Paste Metalink** imports a restricted Metalink 4 document for review. See [operation and recovery](docs/desktop.md) for the test procedure, limitations and upgrade checks.
 
+Downfyn follows the system appearance by default. Choose **Downfyn → Settings…** (**⌘,**) on macOS or **Settings** (**Ctrl+,**) on Windows and Linux to switch to Light or Dark, reduce motion, or adjust [download limits](docs/desktop.md#settings).
+
 ## Run the separate packaged proof
 
 Extract the matching proof archive, enter the extracted folder and use Python 3.13 or later. On Windows use `python` in place of `python3`.

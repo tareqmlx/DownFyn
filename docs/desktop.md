@@ -18,7 +18,17 @@ For a controlled test with a trusted fixture certificate, enter a local HTTPS li
 
 The list shows five rows at a time. Use **Previous** and **Next** to move between groups of five. Page Up and Page Down scroll the window without changing the selected download. Use Tab and Shift-Tab to move between visible controls. Select a filename for details. **Needs attention** collects failures, conflicts and jobs that need a source or a restart decision. When a status change removes the selection from a filter, its details stay open. Use **Reset** or Escape on the queue to clear the search and filter.
 
-A total of zero during transfer displays as unknown. No speed estimate appears when speed is zero. Global limits accept 1–10 simultaneous jobs and 0–1,048,576 KiB/s. Zero disables the bandwidth cap. **Save settings** applies the limits and stores the motion preference. Reduce motion previews immediately. Unsaved edits stay in the form when you switch pages. Each file has one connection and its own optional cap.
+A total of zero during transfer displays as unknown. No speed estimate appears when speed is zero. Each file has one connection and its own optional cap.
+
+## Settings
+
+On macOS, choose **Downfyn → Settings…** or press **⌘,**. The Settings button opens the same window. Changes apply automatically. Press Return or leave the bandwidth field to apply its value. Close Settings with **⌘W** to return to the current download or draft.
+
+**System** follows the desktop appearance at launch and while Downfyn is open. Select **Light** or **Dark** to keep one appearance. On macOS the app saves this choice in user defaults, so it works even when the queue is unavailable. **Reduce motion** limits animations.
+
+**Downloads** accepts 1–10 simultaneous downloads and a total bandwidth limit of 0–1,048,576 KiB/s. Set the limit to 0 for unlimited bandwidth.
+
+On Windows and Linux, use **Settings** or **Ctrl+,**. Appearance and motion preview immediately. Choose **Save settings** to store your choices and apply download limits. System uses the Windows app color mode or the GNOME color scheme. Linux desktops without that setting default to dark.
 
 ## Ownership and recovery
 

@@ -2,9 +2,11 @@
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -78,6 +80,11 @@ class Manager(ExitStack):
         profile = self.home / "Library/Application Support/Downfyn"
         if (profile / "launch.conf").exists() or (profile / "running").exists():
             raise RuntimeError("Unclean shutdown")
+        if self.workflow == "testManager":
+            with sqlite3.connect((profile / "queue.db").as_uri() + "?mode=ro", uri=True) as db:
+                saved = json.loads(db.execute("SELECT payload FROM queue WHERE id=1").fetchone()[0])
+                if saved["limits"]["speed"] != 4096:
+                    raise RuntimeError("Bandwidth setting did not persist")
         for file in profile.glob("queue.db*"):
             data = file.read_bytes()
             if self.origins.https.encode() in data or b"token:" in data:

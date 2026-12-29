@@ -946,3 +946,66 @@ test "a later focus choice takes precedence over returning to a skipped submissi
     assert m.focus.is_none() && scene.focused() == settings && scene.scroll_of(ui.key("root")) == 0.0
     scene.close()
 }
+
+test "appearance follows live changes until explicitly overridden" {
+    let m = Model { page: .Settings, data: transfer.Update { status: "Ready" } }
+    let host = ui.Window.headless(m.theme())
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let modes = ui.key("root").child("appearance").child("theme").child("modes").child("items")
+    for system in [false, true, false] {
+        m.system_light = system
+        assert (m.theme() is .Light) == system
+        provide { ui.WindowHost } { let _ = host.set_theme(m.theme()) }
+        scene.invalidate()
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        assert scene.a11y.node(modes.child("System")) is .Some(node) && (node.flags & ui.SELECTED) != 0
+    }
+    for name in ["Light", "Dark", "System"] {
+        scene.input_with(mut m, .Activate { id: modes.child(name) }, test_draw, test_event)
+        m.system_light = name != "Light"
+        assert (m.theme() is .Light) == (name != "Dark")
+        provide { ui.WindowHost } { let _ = host.set_theme(m.theme()) }
+        scene.invalidate()
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        assert scene.a11y.node(modes.child(name)) is .Some(node) && (node.flags & ui.SELECTED) != 0
+    }
+    scene.close()
+}
+
+test "saving settings records the appearance choice without freezing System to the current theme" {
+    let m = Model { page: .Settings, system_light: true, data: transfer.Update { status: "Ready" } }
+    let req = std.sync.Channel.new<transfer.Request>(2)
+    defer std.sync.Channel.release(move req)
+    let events = std.sync.Channel.new<transfer.Update>(1)
+    defer std.sync.Channel.release(move events)
+    let cmds = ui.Cmds.new<Msg>()
+    for choice in [Option<bool>.None, .Some(false), .Some(true)] {
+        act(mut m, .Appearance(choice))
+        update(mut m, .Save, mut cmds, req, events)
+        assert req.try_recv() is .Ok(request) && request.op is .Limits(limits) && limits.light == choice
+        receive(mut m, transfer.Update { status: "Ready", acknowledged: true, accepted: true })
+        m.show(.Settings)
+    }
+}
+
+test "a separate settings window leaves draft validation and focus intact" {
+    let m = Model { page: .Add, initialized: true, data: transfer.Update { status: "Ready" } }
+    m.draft("invalid")
+    m.show(.Review)
+    let control = m.invalid
+    assert !control.is_none()
+    let req = std.sync.Channel.new<transfer.Request>(1)
+    defer std.sync.Channel.release(move req)
+    let saved = transfer.Limits { jobs: 4, speed: 66, reduced: .Some(false) }
+    m.save_preferences(saved, req)
+    assert m.pending && !m.reduced && m.operation == .Preferences
+    assert req.try_recv() is .Ok(request) && request.op is .Limits(limits) && limits.speed == 66
+    receive(mut m, transfer.Update { status: "Ready", limits: saved, acknowledged: true, accepted: true })
+    assert m.page == .Add && m.invalid == control && m.focus == control && !m.pending
+    assert m.drafts[0].url == "invalid" && !m.settings_failed
+    m.save_preferences(transfer.Limits {}, req)
+    assert m.reduced
+    receive(mut m, transfer.Update { status: "Ready", limits: saved, acknowledged: true, notice: "Try again" })
+    assert m.page == .Add && m.settings_failed && !m.reduced && m.invalid == control
+}

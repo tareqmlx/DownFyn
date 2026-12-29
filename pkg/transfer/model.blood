@@ -26,7 +26,13 @@ namespace transfer
     note: str = ""
     resumable: bool = false
 }
-@derive(std.Json, Copy) pub struct Limits { jobs: u64 = 2, speed: u64 = 0, reduced: Option<bool> = .None }
+@derive(std.Json, Copy) pub struct Limits {
+    jobs: u64 = 2
+    speed: u64 = 0
+    reduced: Option<bool> = .None
+    // An absent override follows the desktop. macOS uses NSUserDefaults.
+    light: Option<bool> = .None
+}
 @derive(std.Json) struct Book {
     next: u64 = 1
     jobs: Vec<Record> = []

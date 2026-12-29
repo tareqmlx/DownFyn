@@ -52,9 +52,9 @@ test "migration retains a transactionally consistent backup and rolls back inter
     }
 }
 
-test "baseline settings decode when no motion preference was recorded" {
+test "baseline settings follow the system when appearance and motion are absent" {
     let old = std.json.decode<Limits>("{\"jobs\":3,\"speed\":0}")?
-    assert old.jobs == 3 && old.reduced is .None
+    assert old.jobs == 3 && old.reduced is .None && old.light is .None
 }
 
 test "failed inspection leaves a cancellable conflict without publication or deletion rights" {

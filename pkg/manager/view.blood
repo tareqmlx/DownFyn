@@ -1,19 +1,37 @@
 namespace manager
 
-@derive(Copy) struct Styles { title: ui.StyleId, warning: ui.StyleId, good: ui.StyleId, caption: ui.StyleId, heading: ui.StyleId, muted: ui.StyleId, panel: ui.StyleId, field: ui.StyleId, hint: ui.StyleId, root: ui.StyleId }
+@derive(Copy) struct Styles {
+    theme: ui.tokens.Theme
+    title: ui.StyleId
+    warning: ui.StyleId
+    good: ui.StyleId
+    caption: ui.StyleId
+    heading: ui.StyleId
+    muted: ui.StyleId
+    panel: ui.StyleId
+    field: ui.StyleId
+    hint: ui.StyleId
+    root: ui.StyleId
+}
 
-fn styles(mut v: ui.View<Msg>) -> Styles {
-    let t = ui.Theme.dark()
-    let field = ui.Style { bg: .Some(t.bg), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0),
-        border_w: 1.0, border: .Some(ui.Color.from_rgb(0x71717d, 1.0)) }
+fn palette(theme: ui.tokens.Theme) -> ui.Theme {
+    match theme { .Light => ui.Theme.light(), .Dark => ui.Theme.dark() }
+}
+
+fn styles(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> Styles {
+    let t = palette(theme)
+    let light = theme is .Light
+    let field = ui.Style { bg: .Some(t.bg), color: .Some(t.text), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(if light { 0x898993u32 } else { 0x71717du32 }, 1.0)) }
     let hint = field
     hint.color = .Some(t.muted)
     Styles {
+        theme
         title: v.style(ui.Style { font: ui.Font.sized(23.0, ui.FACE_SEMIBOLD) })
         heading: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
-        warning: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffac92, 1.0)) })
-        good: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x83dbbd, 1.0)) })
-        caption: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(0xc4c4cf, 1.0)) })
+        warning: v.style(ui.Style { color: .Some(ui.Color.from_rgb(if light { 0xa03112u32 } else { 0xffac92u32 }, 1.0)) })
+        good: v.style(ui.Style { color: .Some(ui.Color.from_rgb(if light { 0x096343u32 } else { 0x83dbbdu32 }, 1.0)) })
+        caption: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(if light { 0x494955u32 } else { 0xc4c4cfu32 }, 1.0)) })
         muted: v.style(ui.Style { color: .Some(t.muted) })
         root: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
         panel: v.style(ui.Style { bg: .Some(t.surface), radius: 12.0, pad: ui.Insets.all(15.0),
@@ -35,22 +53,29 @@ fn filter_name(filter: Filter) -> str {
     match filter { .All => "All", .Active => "Active", .Paused => "Paused", .Finished => "Finished", .Attention => "Needs attention" }
 }
 
-fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
-    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle {}, .Dark, move msg)
+fn Styles.button(st: Styles, mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle {}, st.theme, move msg)
 }
-fn primary(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
-    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Primary }, .Dark, move msg)
+fn Styles.primary(st: Styles, mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Primary }, st.theme, move msg)
 }
-fn choice(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
-    let t = ui.Theme.dark()
-    let style = v.style(ui.Style {
-        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
-        bg: .Some(if selected { ui.Color.from_rgb(0x293749, 1.0) } else { t.surface })
-        border: .Some(if selected { ui.Color.from_rgb(0x8cbbfa, 1.0) } else { ui.Color.from_rgb(0x45454f, 1.0) })
-        color: .Some(t.text), focus_for: v.scope_id().child(key)
-        hover_bg: .Some(ui.Color.from_rgb(0x363946, 1.0))
+fn Styles.selection(st: Styles, mut v: ui.View<Msg>, key: str, selected: bool, font: ui.Font) -> ui.StyleId {
+    let t = palette(st.theme)
+    let light = st.theme is .Light
+    let fill = ui.Color.from_rgb(if light { 0xdcebfdu32 } else { 0x293749u32 }, 1.0)
+    let edge = ui.Color.from_rgb(if light { 0x1462b4u32 } else { 0x8cbbfau32 }, 1.0)
+    let outline = ui.Color.from_rgb(if light { 0xd1d1d6u32 } else { 0x45454fu32 }, 1.0)
+    let hover = ui.Color.from_rgb(if light { 0xe4e7eeu32 } else { 0x363946u32 }, 1.0)
+    v.style(ui.Style {
+        font, color: .Some(t.text), focus_for: v.scope_id().child(key)
+        bg: .Some(if selected { fill } else { t.surface }), hover_bg: .Some(hover)
+        border: .Some(if selected { edge } else { outline })
         radius: 7.0, border_w: if selected { 2.0 } else { 1.0 }, pad: ui.Insets.xy(10.0, 5.0)
     })
+}
+
+fn Styles.choice(st: Styles, mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
+    let style = st.selection(mut v, key, selected, ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center))
     v.button_box(key, label, .Hug, .Fixed(32.0), style, move msg)
     v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
@@ -60,12 +85,12 @@ fn heading(mut v: ui.View<Msg>, key: str, text: str, st: Styles) {
     v.describe_heading()
 }
 
-fn warning(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Danger }, .Dark, move msg)
+fn Styles.danger(st: Styles, mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Danger }, st.theme, move msg)
 }
 
-fn pager(mut v: ui.View<Msg>, key: str, label: str, disabled: bool, move msg: Msg) {
-    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { disabled }, .Dark, move msg)
+fn Styles.pager(st: Styles, mut v: ui.View<Msg>, key: str, label: str, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { disabled }, st.theme, move msg)
 }
 
 fn status(s: transfer.State) -> str {
@@ -97,25 +122,25 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
         v.text("folder-label", "Destination folder", st.caption)
         v.row("destination", ui.Box { gap: 8.0 }) { mut v =>
             v.field("folder", "Destination folder", m.folder, ui.FieldSpec { style: st.input(m.folder) }, |move s| .Folder(move s))
-            button(mut v, "pick", "Choose folder", .Pick)
+            st.button(mut v, "pick", "Choose folder", .Pick)
         }
         error_for(m, st, mut v, "folder-error", ui.key("root").child("destination").child("folder"))
         v.row("tools", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-            button(mut v, "paste", "Paste links", .Paste)
+            st.button(mut v, "paste", "Paste links", .Paste)
             v.text("hint", "One link per clipboard line", st.muted)
             v.space()
-            if m.drafts.len() < 64 { button(mut v, "append", "Another link", .Append) }
+            if m.drafts.len() < 64 { st.button(mut v, "append", "Another link", .Append) }
             else { v.label("64-link limit reached") }
-            if m.pristine() { button(mut v, "metalink", "Paste Metalink", .Import) }
-            else { button(mut v, "discard", "Discard links…", .Discard) }
+            if m.pristine() { st.button(mut v, "metalink", "Paste Metalink", .Import) }
+            else { st.button(mut v, "discard", "Discard links…", .Discard) }
         }
     } else { v.label("Save to ${m.folder}") }
     let end = if m.batch_first + 2 < m.drafts.len() { m.batch_first + 2 } else { m.drafts.len() }
     if m.drafts.len() > 2 {
         v.row("batch", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if m.batch_first > 0 { button(mut v, "prev", "Previous links", .PageBy(false)) }
+            if m.batch_first > 0 { st.button(mut v, "prev", "Previous links", .PageBy(false)) }
             v.label("Links ${m.batch_first+1}–${end} of ${m.drafts.len()}")
-            if end < m.drafts.len() { button(mut v, "next", "Next links", .PageBy(true)) }
+            if end < m.drafts.len() { st.button(mut v, "next", "Next links", .PageBy(true)) }
         }
     }
     for i in m.batch_first..end {
@@ -133,7 +158,7 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
                 v.row("source", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text_box("label", "Link ${i+1}", .Fixed(78.0), .Hug, st.caption)
                     v.field("url", "Link ${i+1}", d.url, ui.FieldSpec { style: st.input(d.url) }, |move s| .Link(i, move s))
-                    if m.drafts.len() > 1 { button(mut v, "drop", "Remove link", .Drop(i)) }
+                    if m.drafts.len() > 1 { st.button(mut v, "drop", "Remove link", .Drop(i)) }
                 }
                 let row = ui.key("root").index(i)
                 error_for(m, st, mut v, "url-error", row.child("source").child("url"))
@@ -142,10 +167,10 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
                     v.field("name", "Filename ${i+1}", d.name, ui.FieldSpec { style: st.input(d.name) }, |move s| .Filename(i, move s))
                     if d.bearer == "" && domain.fixture(d.url) {
                         v.col("consent", ui.Box { w: .Fixed(152.0) }) { mut v =>
-                            ui.kit.checkbox(mut v, "remember", "Remember link", if d.remember { .Checked } else { .Unchecked }, .Remember(i, !d.remember), .Dark)
+                            ui.kit.checkbox(mut v, "remember", "Remember link", if d.remember { .Checked } else { .Unchecked }, .Remember(i, !d.remember), st.theme)
                         }
                     }
-                    button(mut v, "options", if m.options == .Some(i) { "Hide options" } else { "Options" }, .Options(i))
+                    st.button(mut v, "options", if m.options == .Some(i) { "Hide options" } else { "Options" }, .Options(i))
                 }
                 error_for(m, st, mut v, "name-error", row.child("output").child("name"))
                 if m.options == .Some(i) {
@@ -159,7 +184,7 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
                         v.text("hint", "Use a trusted SHA-256 for both copies. Verify the hash before starting.", st.muted)
                     }
                     if !d.imported && d.mirror == "" && !d.remember && domain.https(d.url) {
-                        button(mut v, "token", if d.bearer == "" { "Paste test bearer token" } else { "Remove token" }, .Token(i))
+                        st.button(mut v, "token", if d.bearer == "" { "Paste test bearer token" } else { "Remove token" }, .Token(i))
                     }
                 }
                 if d.bearer != "" { v.label("Token attached · Editing the link removes it") }
@@ -170,22 +195,22 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
     }
     if review { v.label("A resume or retry can mix versions if a server changes a file without changing its size.") }
     if m.unavailable() {
-        button(mut v, "back", if review { "Edit links" } else { "Back to queue" }, .Back)
+        st.button(mut v, "back", if review { "Edit links" } else { "Back to queue" }, .Back)
         return
     }
     if m.submitting { v.text("busy", "Adding this batch. Your links are held until the queue replies.", st.caption); return }
     v.row("submit", ui.Box { gap: 10.0 }) { mut v =>
         if review && end < m.drafts.len() {
-            primary(mut v, "more", "Continue review", .PageBy(true))
-            button(mut v, "back", "Edit links", .Back)
+            st.primary(mut v, "more", "Continue review", .PageBy(true))
+            st.button(mut v, "back", "Edit links", .Back)
         } else if review {
-            primary(mut v, "start", "Start downloads", .Submit(false))
-            button(mut v, "paused", "Add paused", .Submit(true))
-            button(mut v, "back", "Edit links", .Back)
+            st.primary(mut v, "start", "Start downloads", .Submit(false))
+            st.button(mut v, "paused", "Add paused", .Submit(true))
+            st.button(mut v, "back", "Edit links", .Back)
         } else {
-            if m.initialized || m.data.status == "Ready" { primary(mut v, "review", "Review links", .Show(.Review)) }
+            if m.initialized || m.data.status == "Ready" { st.primary(mut v, "review", "Review links", .Show(.Review)) }
             else { v.text("wait", "Waiting for the saved folder and queue before review.", st.muted) }
-            button(mut v, "back", "Back to queue", .Back)
+            st.button(mut v, "back", "Back to queue", .Back)
         }
     }
     if review && !m.refused_control.is_none() { v.text("submit-refusal", m.message, st.warning) }
@@ -204,7 +229,7 @@ fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
             v.text("bytes", size, st.muted)
         }
         if j.total != 0 {
-            ui.kit.progress_bar(mut v, "progress", j.bytes.to_f32() / j.total.to_f32(), 0.0, .Dark)
+            ui.kit.progress_bar(mut v, "progress", j.bytes.to_f32() / j.total.to_f32(), 0.0, st.theme)
             v.decorative()
         }
         if j.state != .Completed { v.text("progress-text", metrics(j), st.caption) }
@@ -231,22 +256,22 @@ fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
         }
         error_for(m, st, mut v, "rename-error", detail_id(j.id).child("rename"))
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
-            if j.state is .Running | .Queued { primary(mut v, "pause", "Pause", .Send(.Pause)) }
-            if j.state == .Queued { button(mut v, "top", "Move to top", .Send(.Top)) }
-            if resumable(j) { primary(mut v, "resume", "Resume", .Resume) }
+            if j.state is .Running | .Queued { st.primary(mut v, "pause", "Pause", .Send(.Pause)) }
+            if j.state == .Queued { st.button(mut v, "top", "Move to top", .Send(.Top)) }
+            if resumable(j) { st.primary(mut v, "resume", "Resume", .Resume) }
             if replaceable(j) {
-                button(mut v, "retry", "Start over", .Send(.StartOver(m.input.clone())))
+                st.button(mut v, "retry", "Start over", .Send(.StartOver(m.input.clone())))
             } else if j.state == .Paused && m.can_restart(j.id) {
-                button(mut v, "retry", "Start over", .Send(.StartOver("")))
+                st.button(mut v, "retry", "Start over", .Send(.StartOver("")))
             }
             if j.live() || j.state is .Interrupted | .NeedsSource || j.unverified() {
-                button(mut v, "cancel", "Cancel", .Send(.Cancel))
+                st.button(mut v, "cancel", "Cancel", .Send(.Cancel))
             }
-            if j.state == .Conflict && j.proof != "" { button(mut v, "save", "Save as", .Send(.Rename(m.rename.clone()))) }
-            if j.partial() { delete_action(mut v, j) }
+            if j.state == .Conflict && j.proof != "" { st.button(mut v, "save", "Save as", .Send(.Rename(m.rename.clone()))) }
+            if j.partial() { st.delete_action(mut v, j) }
             if j.state == .Completed {
-                primary(mut v, "reveal", "Reveal file", .Reveal(j.path()))
-                button(mut v, "copy", "Copy path", .Copy(j.path()))
+                st.primary(mut v, "reveal", "Reveal file", .Reveal(j.path()))
+                st.button(mut v, "copy", "Copy path", .Copy(j.path()))
             }
         }
         if !m.refused_control.is_none() { v.text("refusal", m.message, st.warning) }
@@ -254,7 +279,7 @@ fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
             v.row("rate", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text("label", "File limit in KiB/s", st.muted)
                 v.field("value", "File limit in KiB/s", m.item_speed, ui.FieldSpec { style: st.input(m.item_speed), w: .Fixed(96.0) }, |move s| .ItemSpeed(move s))
-                button(mut v, "apply", "Apply limit", .ApplySpeed)
+                st.button(mut v, "apply", "Apply limit", .ApplySpeed)
                 v.text("hint", "0 for unlimited", st.muted)
             }
             error_for(m, st, mut v, "rate-error", detail_id(j.id).child("rate").child("value"))
@@ -262,8 +287,8 @@ fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
     }
 }
 
-fn delete_action(mut v: ui.View<Msg>, j: transfer.Record) {
-    button(mut v, "delete", "Delete partial data", .Delete(j.gid.clone()))
+fn Styles.delete_action(st: Styles, mut v: ui.View<Msg>, j: transfer.Record) {
+    st.button(mut v, "delete", "Delete partial data", .Delete(j.gid.clone()))
     v.describe(0, "${j.name} · ${j.bytes} bytes · Attempt ${j.gid}")
 }
 
@@ -282,16 +307,16 @@ fn retained(m: Model, st: Styles, mut v: ui.View<Msg>) {
         heading(mut v, "title", "Retained partial downloads", st)
         v.space()
         if count > 5 {
-            pager(mut v, "prev", "Previous partials", first == 0, .Partials(false))
+            st.pager(mut v, "prev", "Previous partials", first == 0, .Partials(false))
             v.label("${first+1}–${end} of ${count}")
-            pager(mut v, "next", "Next partials", end == count, .Partials(true))
+            st.pager(mut v, "next", "Next partials", end == count, .Partials(true))
         }
     }
     for i in first..end {
         let old = m.data.partials[i].clone()
         v.col(old.gid, ui.Box { style: st.panel, gap: 6.0 }) { mut v =>
             partial_summary(mut v, old, st)
-            delete_action(mut v, old)
+            st.delete_action(mut v, old)
         }
     }
 }
@@ -310,11 +335,11 @@ fn queue(m: Model, st: Styles, mut v: ui.View<Msg>) {
     }
     v.row("filters", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
         v.field("search", "Search filenames", m.query, ui.FieldSpec { style: st.input(m.query) }, |move s| .Search(move s))
-        if m.query != "" || m.filter != .All { button(mut v, "reset", "Reset", .Reset) }
+        if m.query != "" || m.filter != .All { st.button(mut v, "reset", "Reset", .Reset) }
         for filter in [Filter.All, .Active, .Paused, .Finished, .Attention] {
             let name = filter_name(filter)
             let label = if filter == .Attention { "${name} (${count})" } else { name.clone() }
-            choice(mut v, name, label, filter == m.filter, .FilterBy(filter))
+            st.choice(mut v, name, label, filter == m.filter, .FilterBy(filter))
         }
     }
     let shown = m.matches()
@@ -334,15 +359,7 @@ fn queue(m: Model, st: Styles, mut v: ui.View<Msg>) {
                 let row = m.data.rows[shown[k]].clone()
                 v.row_ix(row.id, ui.Box { h: .Fixed(40.0), align: .Center, gap: 10.0 }) { mut v =>
                     let chosen = row.id == m.selected
-                    let t = ui.Theme.dark()
-                    let style = v.style(ui.Style {
-                        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
-                        bg: .Some(if chosen { ui.Color.from_rgb(0x293749, 1.0) } else { t.surface })
-                        hover_bg: .Some(ui.Color.from_rgb(0x363946, 1.0))
-                        color: .Some(t.text), radius: 6.0, pad: ui.Insets.xy(10.0, 5.0)
-                        border: .Some(if chosen { ui.Color.from_rgb(0x8cbbfa, 1.0) } else { t.border })
-                        border_w: if chosen { 2.0 } else { 1.0 }, focus_for: v.scope_id().child("select")
-                    })
+                    let style = st.selection(mut v, "select", chosen, ui.Font.sized(13.0, ui.FACE_MEDIUM))
                     v.button_box("select", short(row.name, 22), .Fixed(198.0), .Fixed(32.0), style, .Select(row.id))
                     v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.name)
                     v.text("status", status(row.state), state_style(st, row.state))
@@ -353,34 +370,54 @@ fn queue(m: Model, st: Styles, mut v: ui.View<Msg>) {
         }
         if shown.len() > 5 {
             v.row("pages", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                pager(mut v, "prev", "Previous", first == 0, .PageBy(false))
+                st.pager(mut v, "prev", "Previous", first == 0, .PageBy(false))
                 v.label("${first+1}–${end} of ${shown.len()}")
-                pager(mut v, "next", "Next", end == shown.len(), .PageBy(true))
+                st.pager(mut v, "next", "Next", end == shown.len(), .PageBy(true))
             }
         }
     }
     if m.current() is .Some(j) { details(m, j, st, mut v) }
-    if finished { button(mut v, "clear", "Clear finished history", .Send(.Clear)) }
+    if finished { st.button(mut v, "clear", "Clear finished history", .Send(.Clear)) }
     retained(m, st, mut v)
 }
 
 fn settings(m: Model, st: Styles, mut v: ui.View<Msg>) {
-    v.col("limits", ui.Box { style: st.panel, gap: 12.0 }) { mut v =>
-        heading(mut v, "heading", "Transfer settings", st)
-        v.label("Simultaneous downloads · 1 to 10")
-        v.field("jobs", "Simultaneous downloads", m.jobs, ui.FieldSpec { style: st.input(m.jobs) }, |move s| .Jobs(move s))
-        error_for(m, st, mut v, "jobs-error", ui.key("root").child("limits").child("jobs"))
-        v.label("Total bandwidth in KiB/s · 0 for unlimited")
-        v.field("speed", "Bandwidth limit", m.speed, ui.FieldSpec { style: st.input(m.speed) }, |move s| .Speed(move s))
-        error_for(m, st, mut v, "speed-error", ui.key("root").child("limits").child("speed"))
+    v.col("appearance", ui.Box { style: st.panel, gap: 8.0 }) { mut v =>
+        v.row("theme", ui.Box { align: .Center }) { mut v =>
+            heading(mut v, "heading", "Appearance", st)
+            v.space()
+            let index = match m.light { .None => 0u64, .Some(true) => 1u64, .Some(false) => 2u64 }
+            ui.kit.segments(mut v, "modes", ["System", "Light", "Dark"], index, 234.0, st.theme,
+                |i| .Appearance(if i == 0 { .None } else { .Some(i == 1) }))
+        }
+        ui.kit.divider_h(mut v, "divider", st.theme)
+        ui.kit.switch_compact(mut v, "motion", "Reduce motion", m.reduced, .Motion(!m.reduced), st.theme)
+    }
+    v.col("limits", ui.Box { style: st.panel, gap: 10.0 }) { mut v =>
+        heading(mut v, "heading", "Downloads", st)
+        let limits = ui.key("root").child("limits")
+        v.row("concurrency", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.label("Simultaneous downloads")
+            v.space()
+            v.text("hint", "1 to 10", st.muted)
+            v.field("jobs", "Simultaneous downloads", m.jobs, ui.FieldSpec { w: .Fixed(100.0), style: st.input(m.jobs) }, |move s| .Jobs(move s))
+        }
+        error_for(m, st, mut v, "jobs-error", limits.child("concurrency").child("jobs"))
+        ui.kit.divider_h(mut v, "divider", st.theme)
+        v.row("rate", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.label("Bandwidth limit in KiB/s")
+            v.space()
+            v.text("hint", "0 for unlimited", st.muted)
+            v.field("speed", "Bandwidth limit", m.speed, ui.FieldSpec { w: .Fixed(100.0), style: st.input(m.speed) }, |move s| .Speed(move s))
+        }
+        error_for(m, st, mut v, "speed-error", limits.child("rate").child("speed"))
         v.text("policy", "One connection per file. Files are never split across servers.", st.muted)
-        ui.kit.checkbox(mut v, "motion", "Reduce motion", if m.reduced { .Checked } else { .Unchecked }, .Motion(!m.reduced), .Dark)
         let saved = m.data.limits
         if (std.num.parse_u64(m.jobs) ?? 0) != saved.jobs || (std.num.parse_u64(m.speed) ?? 1048577) != saved.speed ||
-            m.reduced != (saved.reduced ?? true) {
-            v.text("unsaved", "Unsaved changes · Motion previews immediately. Limits apply on save.", st.warning)
+            m.reduced != (saved.reduced ?? true) || m.light != saved.light {
+            v.text("unsaved", "Unsaved changes. Appearance and motion preview immediately.", st.warning)
         }
-        primary(mut v, "save", "Save settings", .Save)
+        st.primary(mut v, "save", "Save settings", .Save)
     }
     v.col("capabilities", ui.Box { style: st.panel, gap: 9.0 }) { mut v =>
         heading(mut v, "title", "Available in this build", st)
@@ -392,13 +429,13 @@ fn settings(m: Model, st: Styles, mut v: ui.View<Msg>) {
 }
 
 fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
-    let st = styles(mut v)
+    let st = styles(mut v, m.theme())
     let mac = std.os.target() is .MacOs
     let mods = ui.Mods { cmd: mac, ctrl: !mac }
     v.scroll("root", ui.Box { h: .Fill, gap: 12.0, style: st.root }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Back)
         v.key(.Char('n'), mods, .Show(.Add))
-        v.key(.Char(','), mods, .Show(.Settings))
+        v.key(.Char(','), mods, .OpenSettings)
         v.key(.Char('w'), mods, .Close)
         v.key(.Char('q'), mods, .Close)
         v.key(.PageDown, ui.Mods {}, .Scroll(true))
@@ -408,14 +445,14 @@ fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
             v.text("status", if m.data.status == "Reconnecting" { "Reconnecting automatically" } else { m.data.status }, st.muted)
             if m.data.status == "Offline" {
                 if m.pending && m.operation == .Reconnect { v.text("waiting", "Connecting…", st.muted) }
-                else { button(mut v, "retry", "Reconnect", .Send(.Reconnect)) }
+                else { st.button(mut v, "retry", "Reconnect", .Send(.Reconnect)) }
             }
             v.space()
             if !m.confirming() {
-                choice(mut v, "queue", "Queue", m.page == .Queue, .Show(.Queue))
-                choice(mut v, "settings", "Settings", m.page == .Settings, .Show(.Settings))
-                if m.page == .Queue && m.data.status == "Ready" && m.data.rows.len() == 0 { primary(mut v, "add", "Add links", .Show(.Add)) }
-                else if !m.unavailable() || m.has_drafts() { choice(mut v, "add", "Add links", m.page is .Add | .Review, .Show(.Add)) }
+                st.choice(mut v, "queue", "Queue", m.page == .Queue, .Show(.Queue))
+                st.choice(mut v, "settings", "Settings", m.page == .Settings, .OpenSettings)
+                if m.page == .Queue && m.data.status == "Ready" && m.data.rows.len() == 0 { st.primary(mut v, "add", "Add links", .Show(.Add)) }
+                else if !m.unavailable() || m.has_drafts() { st.choice(mut v, "add", "Add links", m.page is .Add | .Review, .Show(.Add)) }
             }
         }
         if m.data.status is "Unavailable" | "Incompatible engine" { v.text("diagnostic", m.data.notice, st.warning) }
@@ -431,8 +468,8 @@ fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
             .Discard => {
                 heading(mut v, "heading", "Discard these links?", st)
                 v.label("The links, names, tokens and checksums in this draft will be cleared.")
-                button(mut v, "keep", "Keep editing", .Back)
-                warning(mut v, "discard", "Discard links", .ConfirmDiscard)
+                st.button(mut v, "keep", "Keep editing", .Back)
+                st.danger(mut v, "discard", "Discard links", .ConfirmDiscard)
             }
             .Quit => {
                 heading(mut v, "heading", "Quit Downfyn?", st)
@@ -449,8 +486,8 @@ fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
                 if m.has_drafts() { v.text("drafts", "Unsaved link edits will be lost.", st.warning) }
                 if m.pending { v.label("A request is still being processed.") }
                 if m.input != "" || m.rename != "" { v.text("recovery", "Unsaved recovery edits will be lost.", st.warning) }
-                button(mut v, "stay", "Stay open", .Back)
-                button(mut v, "exit", "Quit Downfyn", .Exit)
+                st.button(mut v, "stay", "Stay open", .Back)
+                st.button(mut v, "exit", "Quit Downfyn", .Exit)
             }
             .Resume => {
                 if m.confirming_request() { v.label("Processing this download…"); return }
@@ -463,10 +500,10 @@ fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
                     let fresh = raw != "" || m.can_restart(j.id)
                     if !fresh { v.label("For a new authenticated download, use Add links.") }
                     else { v.label(if raw == "" { "Start over uses the original link." } else { "Start over uses your new link." }) }
-                    primary(mut v, "confirm", "Resume transfer", .Send(.Resume))
-                    if fresh { button(mut v, "fresh", "Start over", .Send(.StartOver(move raw))) }
+                    st.primary(mut v, "confirm", "Resume transfer", .Send(.Resume))
+                    if fresh { st.button(mut v, "fresh", "Start over", .Send(.StartOver(move raw))) }
                 }
-                button(mut v, "stay", "Stay paused", .Back)
+                st.button(mut v, "stay", "Stay paused", .Back)
             }
             .Delete => {
                 if m.confirming_request() { v.label("Deleting partial data…"); return }
@@ -477,11 +514,11 @@ fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
                 if target is .Some(j) {
                     v.col("attempt", ui.Box { style: st.panel, gap: 8.0 }) { mut v => partial_summary(mut v, j, st) }
                     v.label("Only these staged bytes and their checkpoint will be removed.")
-                    button(mut v, "keep", "Keep partial", .Back)
-                    warning(mut v, "confirm", "Confirm deletion", .Send(.Delete(m.deleting.clone())))
+                    st.button(mut v, "keep", "Keep partial", .Back)
+                    st.danger(mut v, "confirm", "Confirm deletion", .Send(.Delete(m.deleting.clone())))
                 } else {
                     v.label("This partial download is no longer available.")
-                    button(mut v, "keep", "Back to queue", .Back)
+                    st.button(mut v, "keep", "Back to queue", .Back)
                 }
             }
         }
