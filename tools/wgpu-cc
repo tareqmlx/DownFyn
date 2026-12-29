@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
 prefix=$(cd "$(dirname "$0")/../.local/build/wgpu" && pwd)
-exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" '-Wl,-rpath,$ORIGIN' "$@"
+exec clang-19 $(pkg-config --cflags gio-2.0) -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" '-Wl,-rpath,$ORIGIN' "$@"

@@ -1,0 +1,334 @@
+namespace driver
+
+// A test-only contract harness. Contract identities are fixed, while the
+// production adapter independently generates fresh GIDs and session IDs.
+struct Slot {
+    binding: contract.Binding = contract.Binding.new()
+    row: Option<transfer.Record> = .None
+}
+
+fn next(events: std.sync.Channel<transfer.Update>, ack: bool) -> transfer.Update fails { domain.Failure } {
+    for _ in 0..20u64 {
+        let .Ok(e) = events.recv_timeout(18000000000) else { fail domain.Failure.Timeout }
+        if e.status != "Ready" { fail domain.Failure.Offline }
+        if !ack || e.acknowledged { return move e }
+    }
+    fail domain.Failure.Timeout
+}
+
+fn send(commands: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>,
+        move op: transfer.Op, row: Option<transfer.Record>) -> transfer.Update fails { domain.Failure } {
+    let req = transfer.Request { op: move op }
+    if row is .Some(j) { req.id = j.id; req.gid = j.gid.clone() }
+    if commands.try_send(move req) is .Err(_) { fail domain.Failure.Busy }
+    let e = next(events, true)?
+    if !e.accepted { fail domain.Failure.InvalidState }
+    move e
+}
+
+fn observe(j: transfer.Record) -> domain.Success fails { domain.Failure } {
+    let state: domain.Observed = match j.state {
+        .Queued => .Waiting
+        .Running => .Active
+        .Paused => .Paused
+        .Cancelled => .Removed
+        .Completed => .Complete
+        .Failed => .Error
+        _ => fail domain.Failure.InvalidState
+    }
+    .Snapshot(domain.Snapshot { status: state })
+}
+
+priv layer Live(commands: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>, origin: str, folder: str): ports.Engine, contract.Fixture {
+    let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
+    fn execute(request: domain.Request) -> Result<domain.Success, domain.Failure> {
+        let refused = slot.with { mut s => s.binding.admit(request) }
+        if refused is .Some(e) { return .Err(e) }
+        let row = slot.with { mut s => s.row.clone() }
+        if request.command == .Shutdown {
+            commands.close()
+            while !events.is_closed() { let _ = events.recv_timeout(18000000000) }
+            return .Ok(.Stopped)
+        }
+        if row is .Some(j) && j.finished() { return .Ok(observe(j) ?? return .Err(.InvalidState)) }
+        let op: transfer.Op = match request.command {
+            .AddPaused => .Add([transfer.Draft { url: if request.attempt.session == "replacement" { "${origin}/file" } else { "${origin}/slow" }, name: "${request.attempt.session}.bin" }], folder.clone(), true)
+            .Pause => .Pause
+            .Resume => .Resume
+            .Cancel => .Cancel
+            .Observe => .Refresh
+            _ => return .Err(.InvalidState)
+        }
+        try {
+            let e = send(commands, events, move op, row)?
+            let j = e.rows[e.rows.len()-1].clone()
+            slot.with { mut s => s.row = .Some(j.clone()) }
+            .Ok(observe(j)?)
+        } catch { err => .Err(err) }
+    }
+    fn restart() -> bool {
+        let _ = commands.try_send(transfer.Request { op: .Reconnect })
+        for _ in 0..10u64 {
+            let .Ok(e) = events.recv_timeout(18000000000) else { return false }
+            if e.status == "Ready" && e.rows.len() != 0 && e.rows[0].state == .Interrupted {
+                slot.with { mut s => s = Slot {} }
+                return true
+            }
+        }
+        false
+    }
+    fn finish() -> bool {
+        for _ in 0..20u64 {
+            let e = next(events, false) ?? return false
+            if e.rows.len() > 0 && e.rows[0].state == .Completed {
+                slot.with { mut s => s.row = .Some(e.rows[0].clone()) }
+                return true
+            }
+        }
+        false
+    }
+}
+
+fn scenario(n: str) -> bool needs { ports.Engine, contract.Fixture } {
+    match n {
+        "1" => contract.lost_add()
+        "2" => contract.cancel_at_completion()
+        "3" => contract.stale_session()
+        "4" => contract.shutdown_pending()
+        "5" => contract.pause_at_completion()
+        "6" => contract.foreign_attempt()
+        "7" => contract.out_of_order()
+        "8" => contract.lost_paused_cancel()
+        _ => false
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let mode = std.sys.Env.arg(0) ?? return 2
+    let origin = std.sys.Env.arg(1) ?? return 2
+    let folder = std.sys.Env.arg(2) ?? return 2
+    if std.sys.Env.var("DOWNFYN_TEST_HOME") != .Some(folder.clone()) { return 2 }
+    let commands = std.sync.Channel.new<transfer.Request>(4)
+    defer std.sync.Channel.release(move commands)
+    let events = std.sync.Channel.new<transfer.Update>(4)
+    defer std.sync.Channel.release(move events)
+    let ok = false
+    provide { std.tasks.PoolTasks, transfer.Native } {
+        scope {
+            let task = fork { transfer.worker(commands, events) }
+            let first = next(events, false) ?? transfer.Update {}
+            if first.status == "Ready" {
+                if mode.len() > 1 {
+                    ok = replay(mode, first, commands, events, origin, folder)
+                } else {
+                    provide { Live(commands, events, origin, folder) } { ok = scenario(mode) }
+                }
+            }
+            commands.close()
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+fn replay(mode: str, first: transfer.Update, commands: std.sync.Channel<transfer.Request>,
+          events: std.sync.Channel<transfer.Update>, origin: str, folder: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if mode == "concurrent" || mode == "live-change" || mode == "crash" {
+        return fault(mode, commands, events, origin, folder)
+    }
+    if mode == "integrity" || mode == "mirror-retry" || mode == "large" || mode == "import" || mode == "import-restart" || mode == "inspect" {
+        return exercise(mode, first, commands, events, origin, folder)
+    }
+    if mode == "checkpoint" {
+        let rows: Vec<transfer.Draft> = [transfer.Draft { url: "${origin}/slow", name: "resume.bin", remember: true },
+                    transfer.Draft { url: "${origin}/hold", name: "forgotten.bin" }]
+        let started = send(commands, events, .Add(rows, folder.clone(), false), .None) ?? return false
+        if started.rows.len() != 2 { return false }
+        std.time.sleep(std.time.millis(1800))
+        let paused = send(commands, events, .Pause, .Some(started.rows[0].clone())) ?? return false
+        return paused.rows[0].state == .Paused && paused.rows[0].bytes > 0
+    }
+    if mode == "deleted" || mode == "delete" {
+        if first.rows.len() != 1 { return false }
+        if mode == "deleted" { return first.partials.len() == 0 && !first.rows[0].partial() }
+        if first.partials.len() != 1 || !first.rows[0].partial() { return false }
+        let a = send(commands, events, .Delete(first.partials[0].gid.clone()), .None) ?? return false
+        let b = send(commands, events, .Delete(first.rows[0].gid.clone()), .None) ?? return false
+        return a.partials.len() == 0 && !b.rows[0].partial()
+    }
+    if first.rows.len() != 2 || first.rows[0].id != 1 || first.rows[1].id != 2 { return false }
+    let kept = first.rows[0].clone()
+    let forgotten = first.rows[1].clone()
+    if mode == "unverified" {
+        if !kept.unverified() || !forgotten.unverified() { return false }
+        let stopped = send(commands, events, .Cancel, .Some(kept.clone())) ?? return false
+        if stopped.rows[0].state != .Cancelled { return false }
+        let fresh = send(commands, events, .StartOver("${origin}/file"), .Some(forgotten.clone())) ?? return false
+        if fresh.rows[1].gid == forgotten.gid || fresh.rows[1].id != forgotten.id { return false }
+        for _ in 0..8u64 {
+            let done = next(events, false) ?? return false
+            if done.rows[1].state == .Completed { return true }
+        }
+        return false
+    }
+    if kept.state != .Interrupted || !kept.resumable || forgotten.state != .NeedsSource || forgotten.resumable {
+        std.sys.Stdio.eprintln("unexpected recovery eligibility")
+        return false
+    }
+    if mode == "dismiss" { std.time.sleep(std.time.millis(1500)); return true }
+    if mode == "refused" || mode == "changed" {
+        if mode == "refused" {
+            let _ = send(commands, events, .Resume, .Some(kept.clone())) ?? return false
+            for _ in 0..10u64 {
+                let e = next(events, false) ?? return false
+                if e.rows[0].state == .Completed { return false }
+                if e.rows[0].state == .Failed { return e.rows[0].partial() }
+            }
+            return false
+        }
+        // Accept the warning's fresh-start alternative for a same-size replacement.
+        let e = send(commands, events, .StartOver(""), .Some(kept.clone())) ?? return false
+        if e.rows[0].gid == kept.gid || e.rows[0].id != kept.id || e.partials.len() != 1 { return false }
+        for _ in 0..16u64 {
+            let done = next(events, false) ?? return false
+            if done.rows[0].state == .Completed { return true }
+        }
+        return false
+    }
+    if mode == "resume" {
+        let _ = send(commands, events, .Resume, .Some(kept.clone())) ?? return false
+        for _ in 0..18u64 {
+            let e = next(events, false) ?? return false
+            if e.rows[0].state == .Completed && e.rows[0].id == kept.id && e.rows[0].gid == kept.gid {
+                let fresh = send(commands, events, .StartOver("${origin}/file"), .Some(forgotten.clone())) ?? return false
+                if fresh.rows[1].gid == forgotten.gid || fresh.rows[1].id != forgotten.id { return false }
+                for _ in 0..8u64 {
+                    let done = next(events, false) ?? return false
+                    if done.rows[1].state == .Completed {
+                        let cleared = send(commands, events, .Clear, .None) ?? return false
+                        if cleared.rows.len() != 0 || cleared.partials.len() != 1 { return false }
+                        let deleted = send(commands, events, .Delete(forgotten.gid.clone()), .None) ?? return false
+                        return deleted.partials.len() == 0
+                    }
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+fn exercise(mode: str, first: transfer.Update, commands: std.sync.Channel<transfer.Request>,
+            events: std.sync.Channel<transfer.Update>, origin: str, folder: str) -> bool needs { std.sys.Stdio } {
+    let good = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+    let batch = Vec.new<transfer.Draft>()
+    let current = first.clone()
+    if mode == "integrity" {
+        batch.push(transfer.Draft { name: "mirror.bin", url: "${origin}/interrupt", mirror: "${origin}/file", checksum: good.clone() })
+        batch.push(transfer.Draft { name: "reject.bin", url: "${origin}/unknown", checksum: "0000000000000000000000000000000000000000000000000000000000000000" })
+        batch.push(transfer.Draft { name: "empty.bin", url: "${origin}/empty" })
+        batch.push(transfer.Draft { name: "auth.bin", url: "${origin}/private", bearer: "fixture-only", checksum: good.clone() })
+    } else if mode == "mirror-retry" {
+        let d = transfer.Draft { name: "retry.bin", url: "${origin}/interrupt", mirror: "${origin}/file", checksum: good.clone() }
+        let held = send(commands, events, .Add([d], folder.clone(), true), .None) ?? return false
+        if held.rows.len() != 1 || held.rows[0].state != .Paused { return false }
+        current = send(commands, events, .StartOver(""), .Some(held.rows[0].clone())) ?? return false
+        if current.rows.len() != 1 || current.rows[0].gid == held.rows[0].gid ||
+            current.rows[0].id != held.rows[0].id || current.rows[0].expected != .Some(good.clone()) { return false }
+    } else if mode == "large" {
+        batch.push(transfer.Draft { name: "large.bin", url: "${origin}/large" })
+    } else if mode == "import" {
+        let root = "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">"
+        let hash = "<hash type=\"sha-256\">${good}</hash>"
+        let one = "<file name=\"first.bin\">${hash}<url>${origin}/file</url></file>"
+        let two = "<file name=\"second.bin\">${hash}<url>${origin}/unknown</url></file>"
+        batch = transfer.metalink("${root}${one}${two}</metalink>") ?? return false
+        for i in 0..batch.len() { batch[i].remember = true }
+        let paused = send(commands, events, .Add(batch, folder.clone(), true), .None) ?? return false
+        return paused.rows.len() == 2 && paused.rows[0].group == .Some(1) && paused.rows[1].group == .Some(1)
+    } else if mode == "import-restart" {
+        if first.rows.len() != 2 { return false }
+        for j in first.rows {
+            if j.state != .Interrupted || j.group != .Some(1) || j.expected != .Some(good.clone()) { return false }
+            current = send(commands, events, .StartOver(""), .Some(j.clone())) ?? return false
+        }
+    } else if mode == "inspect" {
+        return first.rows.len() > 0
+    } else { return false }
+    if batch.len() > 0 {
+        current = send(commands, events, .Add(batch, folder.clone(), false), .None) ?? return false
+    }
+    for _ in 0..200u64 {
+        let done = true
+        for row in current.rows {
+            if row.live() { done = false; continue }
+            if row.name == "reject.bin" {
+                if !(row.state == .Failed || row.unverified()) { return false }
+            } else if row.state != .Completed {
+                std.sys.Stdio.eprintln("Expected completion of ${row.name} · ${row.note}")
+                return false
+            }
+        }
+        if done { return true }
+        current = next(events, false) ?? return false
+    }
+    false
+}
+
+fn fault(mode: str, commands: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>,
+         origin: str, folder: str) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if mode == "concurrent" {
+        let _ = send(commands, events, .Limits(transfer.Limits { jobs: 10 }), .None) ?? return false
+        let batch = Vec.new<transfer.Draft>()
+        for i in 0..10u64 {
+            batch.push(transfer.Draft { url: "${origin}/slow-${i}", name: "job-${i}.bin" })
+        }
+        let started = send(commands, events, .Add(batch, folder.clone(), false), .None) ?? return false
+        if started.rows.len() != 10 { return false }
+        let tick = std.time.Timer.start()
+        let max = 0u64
+        let active = false
+        for _ in 0..16u64 {
+            let e = next(events, false) ?? return false
+            let elapsed = tick.elapsed_ms()
+            tick = std.time.Timer.start()
+            let running = 0u64
+            let finished = 0u64
+            for j in e.rows {
+                if j.state == .Running && j.bytes > 0 { running += 1 }
+                if j.state == .Completed { finished += 1 }
+            }
+            if running == 10 { active = true }
+            if elapsed > max { max = elapsed }
+            if finished == 10 {
+                std.sys.Stdio.eprintln("Maximum worker snapshot interval ${max} ms")
+                return active && max < 2000
+            }
+        }
+        return false
+    }
+    let row = transfer.Draft { url: "${origin}/hold", name: "held.bin" }
+    let started = send(commands, events, .Add([row], folder.clone(), false), .None) ?? return false
+    if started.rows.len() != 1 { return false }
+    let job = started.rows[0].clone()
+    if mode == "live-change" {
+        std.time.sleep(std.time.millis(1200))
+        let paused = send(commands, events, .Pause, .Some(job.clone())) ?? return false
+        if paused.rows[0].bytes == 0 { return false }
+        let fresh = send(commands, events, .StartOver(""), .Some(job.clone())) ?? return false
+        if fresh.partials.len() != 1 || fresh.rows[0].gid == job.gid { return false }
+        for _ in 0..12u64 {
+            let done = next(events, false) ?? return false
+            if done.rows[0].state == .Completed { return true }
+        }
+        return false
+    }
+    // The controller terminates either the test driver or its verified child.
+    for _ in 0..20u64 {
+        let .Ok(e) = events.recv_timeout(15000000000) else { return false }
+        if e.status == "Ready" && e.rows.len() == 1 && e.rows[0].state == .Interrupted {
+            return e.rows[0].gid == job.gid && e.rows[0].id == job.id
+        }
+    }
+    false
+}

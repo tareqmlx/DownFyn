@@ -1,10 +1,11 @@
 """Prepare the locked native toolchain, build, test and stage a relocatable proof."""
 from hashlib import file_digest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,7 @@ OUT = ROOT / ".local/artifacts"
 PINS = json.loads((ROOT / "build-inputs.json").read_text())
 BLOOD = PINS["blood"]
 EXT = ".exe" if os.name == "nt" else ""
+COMPILER = "bin/blood.exe" if EXT else "blood"
 SYSTEM = {"Darwin": "macos", "Windows": "windows", "Linux": "linux"}[platform.system()]
 ARCH = {"AMD64": "x86_64", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
 TARGET = SYSTEM + "-" + ARCH
@@ -31,6 +33,46 @@ def digest(file):
 def verify(file, expected):
     if digest(file) != expected:
         raise SystemExit(f"SHA-256 mismatch for {file.name}")
+
+
+def engine_inputs():
+    verify(ROOT / "engine/redirect.patch", PINS["patch"])
+    inputs = {"engine/build.sh": digest(ROOT / "engine/build.sh"), "engine/redirect.patch": PINS["patch"]}
+    for name in ("aria2.tar.xz", "openssl.tar.gz"):
+        expected = PINS["downloads"][name]["sha256"]
+        verify(BUILD / name, expected)
+        inputs[name] = expected
+    return inputs
+
+
+def engine_dir(name):
+    if not re.fullmatch(r"engine\.[a-zA-Z0-9]{8}", name) or (BUILD / name).is_symlink():
+        raise SystemExit("Invalid helper build directory")
+    return BUILD / name
+
+
+def engine_outputs(engine):
+    return {name: digest(engine / (name + EXT)) for name in ("aria2-1.37.0/src/aria2c", "ssl/bin/openssl")}
+
+
+def engine_receipt(engine, step):
+    # Verify the archives before extraction, then tie the binaries to the same
+    # source, patch and recipe. Never re-label a cached binary during packaging.
+    receipt = engine / "receipt.json"
+    inputs = {"target": TARGET, "inputs": engine_inputs()}
+    if step == "engine-inputs":
+        with receipt.open("x") as stream:
+            json.dump(inputs, stream)
+        return
+    if not receipt.is_file():
+        raise SystemExit("Missing helper build receipt. Run bash engine/build.sh again.")
+    saved = json.loads(receipt.read_text())
+    complete = {**inputs, "outputs": engine_outputs(engine)}
+    if step == "engine-built" and saved == inputs:
+        receipt.write_text(json.dumps(complete))
+    elif step != "package" or saved != complete:
+        raise SystemExit("Helper build changed. Run bash engine/build.sh again.")
+    return complete
 
 
 def download(filename, url, sha256):
@@ -67,42 +109,144 @@ def fetch():
     if not source.exists():
         subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "--depth=1",
                         "--branch", "v" + version, "https://github.com/anomalyco/blood.git", source], check=True)
-    revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
-    if revision != BLOOD["commit"]:
-        raise SystemExit("Blood source mismatch")
-    subprocess.run(["git", "-C", source, "diff", "--exit-code", "HEAD"], check=True)
-    original = digest(ROOT / "package.lock")
-    subprocess.run([BUILD / ("blood" + EXT), "pkg", "fetch"], check=True, cwd=ROOT)
-    verify(ROOT / "package.lock", original)
+    check_workspace()
+    # An empty cache needs one online fetch. The compiler refuses to populate
+    # it in frozen mode. Require the reviewed lock on both sides of this step.
+    subprocess.run([BUILD / COMPILER, "pkg", "fetch"], check=True, cwd=ROOT,
+                   env=dict(os.environ, BLOOD_TOOLCHAIN="local", BLOOD_TOOLCHAIN_AUTO="0"))
+    verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
     blood("pkg", "fetch")
 
 
+def check_workspace():
+    verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
+    suffix = ".zip" if EXT else ".tar.gz"
+    archive = BUILD / ("blood" + suffix)
+    verify(archive, BLOOD["archives"][TARGET])
+    with (zipfile.ZipFile(archive) if EXT else tarfile.open(archive)) as files:
+        with (files.open(COMPILER) if EXT else files.extractfile(COMPILER)) as member:
+            verify(BUILD / COMPILER, file_digest(member, "sha256").hexdigest())
+    source = BUILD / "source"
+    revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+    if revision != BLOOD["commit"]:
+        raise SystemExit("Blood source mismatch")
+    if subprocess.check_output(["git", "-C", source, "status", "--porcelain"]):
+        raise SystemExit("Blood source tree changed")
+
+
 def blood(*args, cwd=ROOT):
-    env = dict(os.environ, BLOOD_CPU="generic", BLOOD_TOOLCHAIN_AUTO="0")
+    env = dict(os.environ, BLOOD_CPU="generic", BLOOD_TOOLCHAIN_AUTO="0", BLOOD_TOOLCHAIN="local")
     if SYSTEM == "linux":
         env["BLOOD_CC"] = str(ROOT / "tools/wgpu-cc")
     if SYSTEM == "macos":
         env["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
-    command = [BUILD / ("blood" + EXT), "--frozen", *args]
-    print("blood", *args, flush=True)
+    command = [BUILD / COMPILER, "--frozen", *args]
+    print("blood", args[0], flush=True)
     subprocess.run(command, check=True, env=env, cwd=cwd)
 
 
+def application_inputs():
+    # Only code and the explicitly selected toolchain inputs belong in this
+    # receipt. Never record absolute directories, account names or environment.
+    paths = [ROOT / name for name in ("workspace.blood", "package.lock", "build-inputs.json",
+                                      "tools/build.py", "tools/wgpu-cc")]
+    for folder in ("app", "pkg"):
+        paths.extend(p for p in (ROOT / folder).rglob("*")
+                     if p.suffix in {".blood", ".c", ".m", ".inc", ".h"} and p.is_file())
+    if any(p.is_symlink() or p.resolve() != p for p in paths):
+        raise SystemExit("Unexpected source link")
+    return {p.relative_to(ROOT).as_posix(): digest(p) for p in sorted(paths)}
+
+
+def application_receipt():
+    return {"target": TARGET, "inputs": application_inputs(), "compiler": digest(BUILD / COMPILER),
+            "cpu": "generic", "profile": "release", "outputs": {
+                name: digest(BUILD / (name + EXT))
+                for name in ("checklist", "store", "probe", "Downfyn", "manager", "driver")}}
+
+
+def verified_application():
+    path = BUILD / "application.json"
+    if not path.is_file() or json.loads(path.read_text()) != application_receipt():
+        raise SystemExit("Application build changed. Recompile before packaging.")
+    return json.loads(path.read_text())
+
+
 def compile_all():
+    check_workspace()
+    inputs = application_inputs()
     blood("--version")
     blood("build", "ui.checklist.main", "--release", "-o", BUILD / ("checklist" + EXT), cwd=BUILD / "source")
     blood("check")
     blood("lint")
     blood("test")
-    for name in ("store", "probe", "downfyn"):
+    blood("test", "--release")
+    for name in ("store", "probe", "downfyn", "manager", "driver"):
         filename = "Downfyn" if name == "downfyn" else name
         blood("build", name + ".main", "--release", "-o", BUILD / (filename + EXT))
+    receipt = application_receipt()
+    if inputs != receipt["inputs"]:
+        raise SystemExit("Source changed during compilation")
+    (BUILD / "application.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+
+
+def public_member(member):
+    # tarfile otherwise records the builder's account and group on every file.
+    return member.replace(uid=0, gid=0, uname="", gname="", deep=False)
+
+
+def build_roots():
+    roots = {ROOT, Path(__file__).absolute().parents[1], Path.home(), Path.home().resolve()}
+    logical = os.environ.get("PWD")
+    if logical and Path(logical).resolve() == ROOT:
+        roots.add(Path(logical))
+    if os.name == "nt":
+        # Ask the filesystem for real 8.3 aliases. Short names can be disabled.
+        import ctypes
+        short = ctypes.windll.kernel32.GetShortPathNameW
+        buffer = ctypes.create_unicode_buffer(32768)
+        for root in tuple(roots):
+            if 0 < short(str(root), buffer, len(buffer)) < len(buffer):
+                roots.add(Path(buffer.value))
+    return roots
+
+
+def path_markers(roots):
+    paths = set()
+    for root in roots:
+        if root.parent == root:
+            continue
+        paths.add(root.as_posix() + "/")
+        if isinstance(root, PureWindowsPath):
+            paths.add(str(root) + "\\")
+            if root.drive.endswith(":"):
+                paths.add("/" + root.drive[0] + root.as_posix()[2:] + "/")
+    return {p.encode(codec) for p in paths for codec in ("utf-8", "utf-16-le")}
+
+
+def check_build_paths(files):
+    markers = path_markers(build_roots())
+    if os.name == "nt":
+        markers = {m.lower() for m in markers}
+    for path in files:
+        data = path.read_bytes()
+        if os.name == "nt":
+            data = data.lower()
+        if any(marker in data for marker in markers):
+            raise SystemExit(f"Local build path in {path.name}. Rebuild before packaging.")
+
+
+def write_checksums(path, archives):
+    path.write_text("".join(f"{digest(p)}  {p.name}\n" for p in archives),
+                    encoding="ascii", newline="\n")
 
 
 def package():
-    engine = BUILD / (BUILD / "engine-dir").read_text().strip()
+    verified_application()
+    verify(ROOT / BLOOD["packages"], BLOOD["lock_sha256"])
+    engine = engine_dir((BUILD / "engine-dir").read_text().strip())
+    engine_receipt(engine, "package")
     aria = engine / "aria2-1.37.0"
-    verify(ROOT / "engine/redirect.patch", PINS["patch"])
     # Never add stale or unrelated files from a previous staging run to an archive.
     if PROOF.exists():
         previous = BUILD / "previous"
@@ -142,6 +286,7 @@ def package():
         shutil.copy2(BUILD / "wgpu-license.txt", licenses)
     files = [p for p in sorted(PROOF.rglob("*")) if p.is_file()
              and "__pycache__" not in p.parts and p.name != "checksums.json"]
+    check_build_paths(files)
     manifest = {p.relative_to(PROOF).as_posix(): digest(p) for p in files}
     checksums = PROOF / "checksums.json"
     checksums.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -153,17 +298,17 @@ def package():
             if EXT:
                 archive.write(file, arcname)
             else:
-                archive.add(file, arcname)
+                archive.add(file, arcname, filter=public_member)
     source = OUT / f"downfyn-helper-source-{TARGET}.tar.gz"
     with tarfile.open(source, "w:gz") as archive:
         for name in ("aria2.tar.xz", "openssl.tar.gz"):
             verify(BUILD / name, PINS["downloads"][name]["sha256"])
-            archive.add(BUILD / name, ".local/build/" + name)
+            archive.add(BUILD / name, ".local/build/" + name, filter=public_member)
         for name in ("engine/build.sh", "engine/redirect.patch", "engine/GPL-3.0.txt", "build-inputs.json", "NOTICE.md", "LICENSE", "tools/build.py",
                      ".github/workflows/native.yml"):
-            archive.add(ROOT / name, name)
-    (OUT / f"{TARGET}.sha256").write_text("".join(f"{digest(p)}  {p.name}\n" for p in (dest, source)))
-    print("Staged", PROOF)
+            archive.add(ROOT / name, name, filter=public_member)
+    write_checksums(OUT / f"{TARGET}.sha256", (dest, source))
+    print("Staged proof and helper sources for", TARGET)
 
 
 if __name__ == "__main__":
@@ -171,4 +316,7 @@ if __name__ == "__main__":
         raise SystemExit("Use Python 3.13 or newer")
     if TARGET not in PINS["targets"]:
         raise SystemExit(f"Unsupported proof host {TARGET}")
-    {"fetch": fetch, "compile": compile_all, "package": package}[sys.argv[1]]()
+    if sys.argv[1] in ("engine-inputs", "engine-built"):
+        engine_receipt(engine_dir(sys.argv[2]), sys.argv[1])
+    else:
+        {"fetch": fetch, "compile": compile_all, "package": package}[sys.argv[1]]()

@@ -4,9 +4,15 @@ namespace domain
 // cross into history. The label deliberately excludes even the hostname.
 @derive(Eq) pub struct HistorySource { label: str, original: Option<str> }
 
+pub fn https(raw: str) -> bool {
+    raw.len() >= 8 && std.bytes.eq_ignore_ascii_case(raw, 0, 8, "https://")
+}
+
 pub fn source(raw: str, remember: bool) -> Result<HistorySource, Failure> {
-    let secure = raw.starts_with("https://")
-    if !secure && !raw.starts_with("http://") { return .Err(.InvalidInput) }
+    let secure = https(raw)
+    if !secure && (raw.len() < 7 || !std.bytes.eq_ignore_ascii_case(raw, 0, 7, "http://")) {
+        return .Err(.InvalidInput)
+    }
     let start = if secure { 8u64 } else { 7u64 }
     let authority = true
     for i in start..raw.len() {

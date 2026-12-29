@@ -1,0 +1,26 @@
+namespace contract
+
+// Both proof drivers have exactly one slot. Bind on the first AddPaused
+// and never redirect another attempt's command to the occupant.
+pub struct Binding {
+    priv attempt: Option<domain.Attempt> = .None
+    priv closed: bool = false
+}
+
+pub fn Binding.new() -> Binding { Binding {} }
+
+pub fn Binding.admit(mut slot: Binding, request: domain.Request) -> Option<domain.Failure> {
+    if slot.closed { return .Some(.Closed) }
+    if request.serial == 0 || !request.attempt.valid() { return .Some(.InvalidInput) }
+    if slot.attempt is .Some(bound) {
+        if bound.session != request.attempt.session { return .Some(.StaleSession) }
+        if request.command == .AddPaused { return .Some(.Conflict) }
+        if bound != request.attempt { return .Some(.Missing) }
+    } else if request.command == .AddPaused {
+        slot.attempt = .Some(request.attempt.clone())
+    } else if request.command != .Shutdown {
+        return .Some(.Missing)
+    }
+    if request.command == .Shutdown { slot.closed = true }
+    .None
+}

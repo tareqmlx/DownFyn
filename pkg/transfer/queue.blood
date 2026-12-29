@@ -1,0 +1,514 @@
+namespace transfer
+
+fn Book.commit(mut b: Book, i: u64, item: Record) needs { sql.Db, Native } fails { domain.Failure } {
+    b.jobs[i] = item.clone()
+    b.jobs[i].updated = now()
+    b.save()?
+}
+
+fn Book.prune(mut b: Book, clear: bool) needs { Native } {
+    let t = now()
+    let kept = 0u64
+    let i = b.jobs.len()
+    while i > 0 {
+        i -= 1
+        if !b.jobs[i].finished() { continue }
+        let stale = t > b.jobs[i].updated && t - b.jobs[i].updated > 2592000
+        if clear || stale || kept >= 1000 {
+            let old = b.jobs.try_remove(i) ?? continue
+            if old.partial() {
+                old.original = ""
+                b.archives.push(move old)
+            }
+        } else { kept += 1 }
+    }
+}
+
+fn Queue.trim_history(mut q: Queue) needs { Native, sql.Db } fails { domain.Failure } {
+    let before = q.book.jobs.len()
+    q.book.prune(false)
+    if before != q.book.jobs.len() {
+        q.forget_finished()
+        // An expired record must not remain retrievable from a migration snapshot.
+        sql.exec_script("DROP TABLE IF EXISTS upgrade_backup") ?? fail domain.Failure.Disk
+        q.book.save()?
+    }
+}
+
+fn Queue.forget_finished(mut q: Queue) {
+    let i = q.sources.len()
+    while i > 0 {
+        i -= 1
+        let keep = for j in q.book.jobs {
+            if j.id == q.sources[i].id && j.state != .Completed && j.state != .Cancelled { break true }
+        } else { false }
+        if !keep { let _ = q.sources.try_remove(i) }
+    }
+}
+
+fn Record.check_staged(mut j: Record) -> bool needs { Native } {
+    if j.proof != "" && j.file(.Inspect) == j.proof { return true }
+    j.proof = ""
+    j.note = "The staged file changed or is missing. Start over or cancel. Unverified files stay untouched."
+    false
+}
+
+fn Book.publish(mut b: Book, i: u64, mut j: Record) needs { Native, sql.Db } fails { domain.Failure } {
+    j.state = .Finalizing
+    j.intent = .Save
+    b.commit(i, j)?
+    if j.proof == "" {
+        j.proof = j.file(.Inspect)
+        if j.proof == "" {
+            j.state = .Conflict
+            j.note = "File check failed. Start over or cancel. Unverified files stay untouched."
+            b.commit(i, j)?
+            return
+        }
+        // The OS policy, identity and digest must be committed before moving.
+        b.commit(i, j)?
+    }
+    // Require the independent OS digest on normal completion, rename, and
+    // either side of a crash during publication, including zero-byte jobs.
+    if j.expected is .Some(hash) && (!domain.sha256_hex(hash) || !j.proof.ends_with(":${hash}")) {
+        j.state = .Conflict
+        j.proof = ""
+        j.note = "SHA-256 mismatch. File kept in staging. Start over or cancel."
+        b.commit(i, j)?
+        return
+    }
+    if j.file(.Verify) != "" || (j.file(.Publish) != "" && j.file(.Verify) != "") {
+        j.state = .Completed
+        j.note = "Saved"
+    } else {
+        j.state = .Conflict
+        if j.check_staged() { j.note = "Could not save here. Choose a free filename." }
+    }
+    b.commit(i, j)?
+    if j.state == .Completed { let _ = j.file(.Cleanup) }
+}
+
+fn Queue.recover(mut q: Queue) needs { Native, sql.Db } fails { domain.Failure } {
+    q.book.reconcile_deletions()
+    for i in 0..q.book.jobs.len() {
+        let j = q.book.jobs[i].clone()
+        if j.state == .Conflict && j.proof != "" && !j.check_staged() {
+            q.book.jobs[i] = move j
+            continue
+        }
+        if j.state == .Cancelled && j.resumable {
+            j.resumable = false
+            j.note = "Cancelled"
+            q.book.jobs[i] = move j
+            continue
+        }
+        if j.state == .Finalizing {
+            if j.proof != "" { q.book.publish(i, mut j)? }
+            else {
+                j.state = .Conflict
+                j.note = "File check interrupted. Start over or cancel. Unverified files stay untouched."
+                q.book.commit(i, j)?
+            }
+        }
+    }
+    for i in 0..q.book.jobs.len() {
+        let j = q.book.jobs[i].clone()
+        if !j.live() && !(j.state is .Interrupted | .NeedsSource | .Failed) { continue }
+        j.speed = 0
+        j.resumable = false
+        if j.intent == .Cancel {
+            j.state = .Cancelled
+            j.note = "Cancelled"
+        } else if q.url(j) == "" {
+            j.state = .NeedsSource
+            j.note = "Supply a link to start over. Previous bytes stay separate."
+        } else if j.state != .Failed {
+            j.state = .Interrupted
+            j.resumable = j.proof != "" && j.file(.Resume) != ""
+            j.note = if j.resumable { "Paused after restart. Choose Resume or Start over." }
+                else { "No verified checkpoint. Start over to download from the beginning." }
+        }
+        q.book.jobs[i] = move j
+    }
+    q.trim_history()?
+    q.book.clean = false
+    q.book.save()?
+}
+
+fn Queue.apply(mut q: Queue, mut rpc: Rpc, i: u64, s: Status) needs { Native, sql.Db } fails { domain.Failure } {
+    let j = q.book.jobs[i].clone()
+    if !j.live() || j.gid != s.gid || j.session != rpc.session { fail domain.Failure.StaleSession }
+    let old = j.state
+    j.bytes = s.snap.bytes
+    j.total = s.snap.total ?? 0
+    j.speed = s.snap.speed
+    j.note = ""
+    j.state = match s.snap.status {
+        .Waiting => .Queued
+        .Active => .Running
+        .Paused => .Paused
+        .Removed => .Cancelled
+        .Complete => .Finalizing
+        .Error => .Failed
+    }
+    if j.state == .Paused && old != .Paused {
+        j.proof = j.file(.Checkpoint)
+    }
+    if j.state == .Finalizing {
+        j.proof = ""
+        q.book.publish(i, mut j)?
+        q.notice = if j.state == .Completed { "Saved ${j.name}" } else { j.note.clone() }
+    } else if j.finished() {
+        // Cancelling a paused attempt must not adopt a substituted file.
+        if old != .Paused { j.proof = j.file(.Checkpoint) }
+        j.note = if j.state == .Cancelled { "Cancelled. Partial data retained if available." }
+            else if s.error == "32" { "SHA-256 mismatch. Check the source and start over." }
+            else if s.error == "8" { "Server refused ranges. Start over." }
+            else if s.error == "9" || s.error == "16" { "Check destination permissions and free space." }
+            else { "Transfer failed. Check the link and start over." }
+        q.notice = j.note.clone()
+        q.book.commit(i, j)?
+    } else if j.state != old || (j.state == .Running && now() >= j.updated + 5) {
+        q.book.commit(i, j)?
+    } else { q.book.jobs[i] = j.clone() }
+    if s.snap.status is .Removed | .Complete | .Error {
+        if j.state == .Completed || j.state == .Cancelled {
+            for k in 0..q.sources.len() {
+                if q.sources[k].id == j.id { let _ = q.sources.swap_remove(k) ?? break; break }
+            }
+        }
+        let _ = rpc.call("removeDownloadResult", ",\"${j.gid}\"") ?? std.json.Value.Null
+    }
+}
+
+fn Queue.refresh(mut q: Queue, mut r: Rpc) needs { Native, sql.Db } fails { domain.Failure } {
+    let statuses = r.observe()?
+    for i in 0..q.book.jobs.len() {
+        if !q.book.jobs[i].live() { continue }
+        let gid = q.book.jobs[i].gid.clone()
+        let found = for row in statuses {
+            if row.gid == gid { q.apply(mut r, i, row)?; break true }
+        } else { false }
+        if !found {
+            let row = r.status(gid)?
+            q.apply(mut r, i, row)?
+        }
+    }
+}
+
+fn Queue.submit(mut q: Queue, mut r: Rpc, i: u64, resume: bool) needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+    let j = q.book.jobs[i].clone()
+    let src = q.source(j)
+    j.session = r.session.clone()
+    j.state = .Submitting
+    j.resumable = false
+    q.book.commit(i, j)?
+    // A bearer is single-attempt only. Do not silently replay its URL after
+    // losing the helper, retrying or quitting.
+    if src.bearer != "" {
+        for k in 0..q.sources.len() {
+            if q.sources[k].id == j.id { let _ = q.sources.try_remove(k); break }
+        }
+    }
+    let paused = r.add(j, src, resume)?
+    q.apply(mut r, i, paused)?
+    if j.intent == .Start {
+        let next = r.action(q.book.jobs[i], .Resume)?
+        q.apply(mut r, i, next)?
+    }
+}
+
+fn name_key(name: str) -> str needs { Native } {
+    if std.os.target() is .MacOs { return host(22, name, 0) }
+    std.text.lower(name)
+}
+
+// A destination refusal is recoverable. Never admit part of a batch or stop a
+// previous attempt before the replacement's private directory is usable.
+fn Record.stage_new(mut j: Record) -> bool needs { Native } {
+    j.stage = j.file(.Stage)
+    if j.stage == "" { return false }
+    if j.file(.Empty) != "" { return true }
+    let _ = j.file(.Cleanup)
+    false
+}
+
+fn Queue.reject_link(mut q: Queue, i: u64, field: InputField, reason: str) -> bool {
+    q.rejected_field = field
+    q.rejected_link = .Some(i)
+    q.notice = "Link ${i+1} · ${reason}"
+    false
+}
+
+fn Queue.prepare(mut q: Queue, rows: Vec<Draft>, folder: str, paused: bool) -> bool needs { Native, sql.Db } fails { domain.Failure } {
+    if !domain.safe_folder(folder) || rows.len() == 0 || rows.len() > 64 { return false }
+    let pending = Vec.new<Record>()
+    for i in 0..rows.len() {
+        let draft = rows[i].clone()
+        let problem = draft.problem()
+        if problem != "" { q.notice = problem; return false }
+        let .Ok(source) = domain.source(draft.url, draft.remember) else { return false }
+        let j = Record { id: q.book.next + i, gid: random_gid(), name: draft.name.clone(), folder: folder.clone(),
+            label: source.label, original: source.original ?? "", intent: if paused { .Pause } else { .Start } }
+        if draft.checksum != "" { j.expected = .Some(std.text.lower(draft.checksum)) }
+        if draft.imported { j.group = .Some(q.book.next) }
+        let key = name_key(j.name)
+        if key == "" { return false }
+        for k in 0..i {
+            if name_key(rows[k].name) == key { return q.reject_link(i, .Name, "Duplicate filename.") }
+            if draft.overlaps(rows[k]) {
+                return q.reject_link(i, draft.overlap_field(rows[k]), "Duplicate link or mirror.")
+            }
+        }
+        for old in q.book.jobs {
+            if old.finished() { continue }
+            let existing = q.source(old)
+            let d = Draft { url: existing.url, mirror: existing.mirror, name: old.name.clone() }
+            if draft.overlaps(d) {
+                return q.reject_link(i, draft.overlap_field(d), "This link or mirror is already in the queue.")
+            }
+            if old.folder == folder && name_key(old.name) == key {
+                return q.reject_link(i, .Name, "This filename is already in the queue.")
+            }
+        }
+        pending.push(move j)
+    }
+    for i in 0..pending.len() {
+        let staged = pending[i].stage_new()
+        if staged && pending[i].file(.Available) != "" { continue }
+        for k in 0..i { let _ = pending[k].file(.Cleanup) }
+        if !staged {
+            return q.reject_link(i, .Folder, "Choose a writable folder with free space.")
+        }
+        let _ = pending[i].file(.Cleanup)
+        return q.reject_link(i, .Name, "Choose a filename that is free in this folder.")
+    }
+    for i in 0..pending.len() {
+        q.sources.push(Source { id: pending[i].id, url: rows[i].url.clone(),
+            mirror: rows[i].mirror.clone(), bearer: rows[i].bearer.clone() })
+        q.book.jobs.push(pending[i].clone())
+        q.book.next += 1
+    }
+    q.book.folder = folder.clone()
+    q.book.save()?
+    true
+}
+
+fn Record.clear_partial(mut j: Record) {
+    j.proof = ""
+    j.resumable = false
+    j.bytes = 0
+    j.speed = 0
+    j.note = match j.state {
+        .Cancelled => "Cancelled. Partial data deleted."
+        .NeedsSource => "Partial data deleted. Supply a link to start over."
+        .Failed => if j.note != "" { j.note.clone() } else { "Partial data deleted. Start over to try again." }
+        _ => "Partial data deleted. Start over to try again."
+    }
+    j.intent = if j.state == .Cancelled { .Cancel } else { .Pause }
+}
+
+// A crash can separate the unlink from the final database save. Never repeat
+// a deletion on startup. Only reconcile absence under the original stage ID.
+fn Book.reconcile_deletions(mut b: Book) needs { Native } {
+    let i = b.archives.len()
+    while i > 0 {
+        i -= 1
+        if b.archives[i].intent == .Delete && b.archives[i].file(.Absent) != "" {
+            let _ = b.archives.try_remove(i)
+        }
+    }
+    for k in 0..b.jobs.len() {
+        if b.jobs[k].intent == .Delete && b.jobs[k].partial() && b.jobs[k].file(.Absent) != "" {
+            b.jobs[k].clear_partial()
+        }
+    }
+}
+
+fn Record.discard(j: Record) -> bool needs { Native } {
+    j.file(.Discard) != "" || j.file(.Absent) != ""
+}
+
+fn Queue.remove_partial(mut q: Queue, gid: str) -> bool needs { Native, sql.Db } fails { domain.Failure } {
+    for i in 0..q.book.archives.len() {
+        if q.book.archives[i].gid != gid { continue }
+        q.book.archives[i].intent = .Delete
+        q.book.save()?
+        if !q.book.archives[i].discard() { return false }
+        let archived = q.book.archives.try_remove(i) ?? return false
+        q.book.save()?
+        let _ = archived.file(.Cleanup)
+        return true
+    }
+    for i in 0..q.book.jobs.len() {
+        if q.book.jobs[i].gid != gid || !q.book.jobs[i].partial() { continue }
+        q.book.jobs[i].intent = .Delete
+        q.book.save()?
+        if !q.book.jobs[i].discard() { return false }
+        q.book.jobs[i].clear_partial()
+        q.book.save()?
+        let _ = q.book.jobs[i].file(.Cleanup)
+        return true
+    }
+    false
+}
+
+fn Rpc.file_limit(mut r: Rpc, gid: str, speed: u64) -> bool needs { Native } fails { domain.Failure } {
+    if !domain.valid_gid(gid) || speed > 1048576 { return false }
+    let ack = r.call("changeOption", ",\"${gid}\",{\"max-download-limit\":\"${speed}K\"}")?
+    ack.as_str() == .Some("OK")
+}
+
+fn Queue.reset_reply(mut q: Queue) {
+    q.notice = ""
+    q.admitted = false
+    q.rejected_link = .None
+    q.rejected_field = .Name
+}
+
+fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+    q.reset_reply()
+    match req.op {
+        .Refresh => { q.refresh(mut r)?; return true }
+        .Add(rows, folder, paused) => {
+            let first = q.book.jobs.len()
+            if !q.prepare(rows, folder, paused)? { return false }
+            // The whole batch is durable before the first helper call.
+            q.admitted = true
+            for index in first..q.book.jobs.len() { q.submit(mut r, index, false)? }
+            return true
+        }
+        .Limits(limits) => {
+            if limits.jobs < 1 || limits.jobs > 10 || limits.speed > 1048576 { return false }
+            let old = q.book.limits
+            q.book.limits = limits
+            q.book.save()?
+            if r.limits(limits) { return true }
+            q.book.limits = old
+            q.book.save()?
+            fail domain.Failure.Offline
+        }
+        .Delete(gid) => return q.remove_partial(gid)?
+        .Clear => {
+            q.book.prune(true)
+            q.forget_finished()
+            sql.exec_script("DROP TABLE IF EXISTS upgrade_backup") ?? fail domain.Failure.Disk
+            q.book.save()?
+            return true
+        }
+        _ => {}
+    }
+    for i in 0..q.book.jobs.len() {
+        let j = q.book.jobs[i].clone()
+        if j.id != req.id || j.gid != req.gid { continue }
+        let cmd: domain.Command = .Observe
+        match req.op {
+            .Rename(name) if j.state == .Conflict && j.proof != "" && domain.safe_name(name) => {
+                if !j.check_staged() {
+                    q.notice = j.note.clone()
+                    q.book.commit(i, j)?
+                    return false
+                }
+                j.name = name.clone()
+                // Re-run the OS policy for the new extension before publishing.
+                j.proof = ""
+                q.book.publish(i, mut j)?
+                q.notice = if j.state == .Completed { "Saved ${j.name}" } else { j.note.clone() }
+                return j.state == .Completed
+            }
+            .StartOver(raw) if j.state is .Failed | .Interrupted | .NeedsSource | .Paused || j.unverified() => {
+                // A confirmed removal forgets the old in-memory source. Capture
+                // both locations before stopping, and check the destination first.
+                let url = if raw != "" { raw.clone() } else { q.url(j) }
+                let mirror = if raw == "" { q.source(j).mirror } else { "" }
+                if !domain.fixture(url) {
+                    q.notice = "Supply a new local link. For a new token, use Add links."
+                    return false
+                }
+                let .Ok(src) = domain.source(url, raw == "" && j.original != "") else { return false }
+                let fresh = Record { id: j.id, gid: random_gid(), name: j.name.clone(), folder: j.folder.clone(),
+                    label: src.label, original: src.original ?? "", limit: j.limit, expected: j.expected.clone(), group: j.group }
+                if fresh.file(.Available) == "" {
+                    q.notice = "Check the destination folder. If a file with this name already exists, move it before starting over."
+                    return false
+                }
+                if !fresh.stage_new() {
+                    q.notice = "Cannot start over. Check folder permissions and free space. The previous attempt is unchanged."
+                    return false
+                }
+                let committed = false
+                defer { if !committed { let _ = fresh.file(.Cleanup) } }
+                if j.live() {
+                    j.intent = .Cancel
+                    q.book.commit(i, j)?
+                    let stopped = r.action(j, .Cancel)?
+                    q.apply(mut r, i, stopped)?
+                    if stopped.snap.status != .Removed { return false }
+                    q.notice = ""
+                    j = q.book.jobs[i].clone()
+                }
+                if j.partial() { j.original = ""; q.book.archives.push(j.clone()) }
+                else if j.file(.Absent) != "" { let _ = j.file(.Cleanup) }
+                for k in 0..q.sources.len() {
+                    if q.sources[k].id == j.id { let _ = q.sources.try_remove(k); break }
+                }
+                q.sources.push(Source { id: j.id, url: move url, mirror })
+                q.book.commit(i, fresh)?
+                committed = true
+                q.submit(mut r, i, false)?
+                return true
+            }
+            .Speed(speed) if j.live() && speed <= 1048576 => {
+                if !r.file_limit(j.gid, speed)? {
+                    q.notice = "Could not confirm the file limit. The previous limit is still saved."
+                    return false
+                }
+                j.limit = speed
+                q.book.commit(i, j)?
+                return true
+            }
+            .Resume if j.state == .Interrupted && j.resumable => {
+                if j.file(.Resume) == "" { return false }
+                q.book.jobs[i].intent = .Start
+                q.submit(mut r, i, true)?
+                return true
+            }
+            .Pause if j.state is .Running | .Queued => { cmd = .Pause; j.intent = .Pause }
+            .Resume if j.state == .Paused => {
+                if j.file(.Writable) == "" {
+                    q.notice = "Check the original folder, permissions and free space."
+                    return false
+                }
+                let unchanged = if j.proof == "" { j.bytes == 0 && j.file(.Empty) != "" }
+                    else { j.file(.Checkpoint) == j.proof }
+                if !unchanged {
+                    q.notice = "The partial file changed. Start over to keep it separate."
+                    return false
+                }
+                cmd = .Resume
+                j.intent = .Start
+            }
+            .Cancel if j.live() => { cmd = .Cancel; j.intent = .Cancel }
+            .Cancel if j.state is .Interrupted | .NeedsSource || j.unverified() => {
+                j.note = if j.unverified() { "Cancelled. Unverified files were left untouched." } else { "Cancelled" }
+                j.resumable = false
+                j.state = .Cancelled
+                j.intent = .Cancel
+                q.book.commit(i, j)?
+                return true
+            }
+            .Top if j.state == .Queued => { cmd = .Move(0); j.intent = .Move }
+            _ => return false
+        }
+        q.book.commit(i, j)?
+        let status = r.action(j, cmd)?
+        q.apply(mut r, i, status)?
+        if cmd is .Move(_) && status.snap.status == .Waiting {
+            let moved = q.book.jobs.remove(i) ?? return false
+            q.book.jobs.insert(0, move moved) ?? return false
+            q.book.save()?
+        }
+        return true
+    }
+    false
+}

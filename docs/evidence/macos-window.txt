@@ -7,27 +7,41 @@ Window 480.0 x 356.0, scale 2.0
   command 10 response 104
   command 9 response 0
   command 3 response 101
-  command 4 response 10
+  command 4 response 11
 PASS smoke
 PASS no-replace publication 91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938
 PASS owned helper reaped
 
-    t =     3.13s Click "Add download" Button
+    t =     2.60s Click "Docs reviewed" CheckBox
+Test Case '-[DownfynUITests.WindowTests testChecklist]' passed (7.219 seconds).
+PASS delayed reply delivered and window process reaped
+    t =     2.59s Click "Add download" Button
+    t =     5.22s Type '⎋' key (XCUIKeyboardKeyEscape) with no modifiers
+Test Case '-[DownfynUITests.WindowTests testCloseWhilePending]' passed (11.391 seconds).
+    t =     2.90s Click "Add download" Button
   command 9 response 0
-    t =     4.67s Click "Stall" Button
+    t =     4.46s Click "Stall" Button
   command 11 response 110
-    t =     7.76s Type 'still responsive' into "Paste a test note" TextField
-    t =     8.11s Click "Stop helper" Button
+    t =     7.07s Click TextField (First Match)
+    t =     7.59s Type 'still responsive' into "Paste a test note" TextField
+    t =     7.94s Click "Stop helper" Button
   command 10 response 104
-    t =     9.69s Click "Retry" Button
+    t =     9.50s Click "Retry" Button
   command 9 response 0
-    t =    11.24s Click "Pause" Button
+    t =    11.07s Click "Pause" Button
   command 3 response 101
-    t =    12.80s Click "Resume" Button
+    t =    12.65s Click "Resume" Button
   command 4 response 25
-    t =    18.34s Type '⎋' key (XCUIKeyboardKeyEscape) with no modifiers
+    t =    19.19s Type '⎋' key (XCUIKeyboardKeyEscape) with no modifiers
 PASS uitest
 PASS no-replace publication 91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938
-Test Case '-[DownfynUITests.WindowTests testDownload]' passed (18.842 seconds).
-** TEST EXECUTE SUCCEEDED **
+Test Case '-[DownfynUITests.WindowTests testDownload]' passed (19.624 seconds).
+    t =     2.33s Click and drag from "Downfyn" Window[0.50, 1.00] -> (0.0, -2.0) to "Downfyn" Window[0.50, 1.00] -> (0.0, -2.0) -> (0.0, -150.0) with velocity of 500.00 pixels per second, and then hold for 0.0 seconds
+    t =     3.18s Type '⇟' key (XCUIKeyboardKeyPageDown) with no modifiers
 PASS owned helper reaped
+    t =     4.26s Click "Paste a test note" TextField
+    t =     4.77s Type 'after resize' into "Paste a test note" TextField
+    t =     5.03s Type '⇞' key (XCUIKeyboardKeyPageUp) with no modifiers
+    t =     6.27s Type '⎋' key (XCUIKeyboardKeyEscape) with no modifiers
+Test Case '-[DownfynUITests.WindowTests testResizeAndScroll]' passed (6.484 seconds).
+** TEST EXECUTE SUCCEEDED **

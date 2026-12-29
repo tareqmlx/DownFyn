@@ -1,0 +1,77 @@
+{
+  "base_commit": "6ed48feb6326f8ab457ed36a6ed3216f779d03c7",
+  "blood_sha256": "50913458f1b8177e8a094bb49efec55f5c7d13c6fedd06feef828207a2eba1c6",
+  "helper": {
+    "inputs": {
+      "aria2.tar.xz": "60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b",
+      "engine/build.sh": "cc945bba24663c62f98a9b8e886fb9ab5dcdc71e50482d17edd4ea39021b39da",
+      "engine/redirect.patch": "0b6b04da1407c6f7dc9e2cefe82961127b949a98628b4842c3bcb6431ba824b8",
+      "openssl.tar.gz": "809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03"
+    },
+    "outputs": {
+      "aria2-1.37.0/src/aria2c": "42e0a96633f2059a63b01e495633f792e585156d47578689475384a9c3eeea36",
+      "ssl/bin/openssl": "238b918755aa3ff594d4779cf5f7dbd7ca8b3e73d7bbf5a28a48fa2e68c6cf69"
+    },
+    "target": "macos-arm64"
+  },
+  "helper_compiler": "21.0.0",
+  "imports": {
+    "Downfyn": [
+      "AppKit",
+      "Carbon",
+      "CoreFoundation",
+      "CoreGraphics",
+      "CoreText",
+      "CoreVideo",
+      "Foundation",
+      "IOSurface",
+      "ImageIO",
+      "Metal",
+      "QuartzCore",
+      "UniformTypeIdentifiers",
+      "libSystem.B.dylib",
+      "libobjc.A.dylib"
+    ],
+    "aria2c": [
+      "Security",
+      "libSystem.B.dylib",
+      "libc++.1.dylib"
+    ],
+    "checklist": [
+      "AppKit",
+      "Carbon",
+      "CoreFoundation",
+      "CoreGraphics",
+      "CoreText",
+      "CoreVideo",
+      "Foundation",
+      "IOSurface",
+      "ImageIO",
+      "Metal",
+      "QuartzCore",
+      "UniformTypeIdentifiers",
+      "libSystem.B.dylib",
+      "libobjc.A.dylib"
+    ],
+    "openssl": [
+      "libSystem.B.dylib"
+    ],
+    "probe": [
+      "libSystem.B.dylib"
+    ],
+    "store": [
+      "libSystem.B.dylib"
+    ]
+  },
+  "lock_sha256": "991650befae985176a4e7f46271dfb6c3272b507e9152781c19fb23c0cb780b9",
+  "manifest_sha256": "0c871b2a62e850575d1c24358351a430f3c0dc3534dfd225ed06eb818e41eea3",
+  "modified": true,
+  "target": "macos-arm64",
+  "tools": {
+    "clang": "21.0.0",
+    "os": "27.3.1",
+    "python": "3.15.3",
+    "sdk": "27.3",
+    "xcode": "27.3"
+  }
+}

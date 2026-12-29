@@ -1,4 +1,13 @@
-PASS Blood SQLite FULL sync, reopen, two interrupted writes and recovery
+PASS SQLite WAL and FULL sync, two interrupted writes and recovery after committed crash
+PASS certificate generation ignores ambient OpenSSL configuration
+PASS wrong port and owner rejected before transmitting RPC data
+PASS private listener collision recovered on a fresh port
+PASS active cancellation confirmed removed
+PASS graceful active shutdown with exit 7
+PASS graceful close settles active transfer before checking errors
+PASS window crash recovery, retry to completion and ownership timeout
+PASS truncated, malformed JSON and non-UTF-8 response recovery
+PASS shutdown after a transfer error with and without successful retry
 PASS IPv4 ownership, authenticated handshake, missing and incorrect tokens
 PASS complete http/relative -> http/file
 PASS complete https/same -> https/file
@@ -25,5 +34,21 @@ PASS unrelated certificate rejected before HTTP
   command 7 response 107
   command 1 response 101
   command 6 response 106
+  command 7 response 107
+  command 1 response 101
+  command 4 response 0
+  command 8 response 100
+  command 3 response 100
+  command 7 response 107
+  command 1 response 101
+  command 7 response 107
+  command 1 response 101
+  command 4 response 0
+  command 3 response 101
+  command 5 response 102
+  command 7 response 107
+  command 1 response 101
+  command 5 response 102
+  command 5 response 102
 PASS contract
 PASS owned helper reaped

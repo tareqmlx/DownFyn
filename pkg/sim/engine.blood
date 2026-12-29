@@ -1,24 +1,24 @@
 namespace sim
 
-@derive(Copy) pub struct Engine {
+pub struct Engine {
+    priv slot: contract.Binding = contract.Binding.new()
     current: Option<domain.Observed> = .None
-    stopped: bool = false
     adds: u64 = 0
 }
 
 pub fn Engine.execute(mut engine: Engine, request: domain.Request) -> Result<domain.Success, domain.Failure> {
-    if engine.stopped { return .Err(.Closed) }
+    if engine.slot.admit(request) is .Some(reason) { return .Err(reason) }
     match request.command {
-        .Shutdown => { engine.stopped = true; return .Ok(.Stopped) }
+        .Shutdown => return .Ok(.Stopped)
         .AddPaused => {
-            if engine.current is .Some(_) { return .Err(.Conflict) }
             engine.adds += 1
             engine.current = .Some(.Paused)
         }
         .Resume if engine.current == .Some(.Paused) => engine.current = .Some(.Active)
         .Pause if engine.current == .Some(.Active) => engine.current = .Some(.Paused)
+        .Pause if engine.current == .Some(.Complete) => {}
         .Cancel if engine.current != .Some(.Complete) => engine.current = .Some(.Removed)
-        .Cancel | .Observe | .Move(_) => {}
+        .Cancel | .Observe => {}
         _ => return .Err(.InvalidState)
     }
     let .Some(status) = engine.current else { return .Err(.Missing) }

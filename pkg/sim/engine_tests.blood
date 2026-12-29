@@ -2,12 +2,59 @@ namespace sim
 test "lost add reconciles by GID and duplicate replies do nothing" {
     provide { Local } { assert contract.lost_add() }
 }
+test "a lost paused cancellation reconciles without offering retry" {
+    provide { Local } { assert contract.lost_paused_cancel() }
+}
 test "a delayed poll cannot undo completion" {
     provide { Local } { assert contract.cancel_at_completion() }
+}
+test "completion wins when pause reaches the engine too late" {
+    provide { Local } { assert contract.pause_at_completion() }
 }
 test "replacement session fences replies even with the same serial" {
     provide { Local } { assert contract.stale_session() }
 }
 test "shutdown fences a pending operation" {
     provide { Local } { assert contract.shutdown_pending() }
+}
+test "foreign requests cannot operate on the bound attempt" {
+    provide { Local } { assert contract.foreign_attempt() }
+}
+test "old running snapshots cannot undo a later confirmed pause" {
+    provide { Local } { assert contract.out_of_order() }
+}
+
+priv fn request(command: domain.Command) -> domain.Request {
+    let j = contract.job("sim")
+    domain.Request { attempt: j.attempt.clone(), serial: 1, command }
+}
+
+test "the simulator rejects commands with missing, invalid or closed state" {
+    let e = Engine {}
+    assert e.execute(request(.Observe)) == .Err(.Missing)
+    assert e.execute(request(.Cancel)) == .Err(.Missing)
+    assert e.current is .None
+    assert e.execute(request(.Resume)) == .Err(.Missing)
+    assert e.execute(request(.AddPaused)) == .Ok(.Snapshot(domain.Snapshot { status: .Paused }))
+    assert e.execute(request(.AddPaused)) == .Err(.Conflict)
+    assert e.execute(request(.Move(0))) == .Err(.InvalidState)
+    assert e.current == .Some(.Paused)
+    assert e.adds == 1
+    assert e.execute(request(.Pause)) == .Err(.InvalidState)
+    assert e.execute(request(.Shutdown)) == .Ok(.Stopped)
+    assert e.execute(request(.Observe)) == .Err(.Closed)
+}
+
+test "only an active transfer can finish and cancellation confirms removal" {
+    provide { Local } {
+        assert !contract.Fixture.finish()
+        assert ports.Engine.execute(request(.AddPaused)) is .Ok(_)
+        assert !contract.Fixture.finish()
+        assert ports.Engine.execute(request(.Resume)) is .Ok(_)
+        assert ports.Engine.execute(request(.Pause)) == .Ok(.Snapshot(domain.Snapshot { status: .Paused }))
+        assert !contract.Fixture.finish()
+        assert ports.Engine.execute(request(.Resume)) is .Ok(_)
+        assert ports.Engine.execute(request(.Cancel)) == .Ok(.Snapshot(domain.Snapshot { status: .Removed }))
+        assert !contract.Fixture.finish()
+    }
 }

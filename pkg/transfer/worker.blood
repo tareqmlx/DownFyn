@@ -1,0 +1,226 @@
+namespace transfer
+
+priv fn Queue.event(q: Queue, status: str, ack: bool, accepted: bool) -> Update {
+    let e = Update { status: status.clone(), rows: q.book.jobs.clone(), partials: q.book.archives.clone(),
+        next: q.book.next, rejected_link: q.rejected_link, rejected_field: q.rejected_field,
+        notice: q.notice.clone(), folder: q.book.folder.clone(), limits: q.book.limits, acknowledged: ack, accepted }
+    for i in 0..e.partials.len() { e.partials[i].original = "" }
+    for i in 0..e.rows.len() {
+        let j = e.rows[i]
+        if (j.state is .Paused | .Interrupted | .NeedsSource | .Failed | .Conflict) && j.original == "" {
+            let known = for source in q.sources { if source.id == j.id && source.url != "" { break true } } else { false }
+            if !known { e.missing_sources.push(j.id) }
+        }
+        // Consent is visible to the UI. The worker retains the actual link.
+        if e.rows[i].original != "" { e.rows[i].original = "remembered" }
+    }
+    move e
+}
+
+// A request can arrive while a background refresh is failing. It never
+// reached the helper, so it must not inherit the previous command's result.
+fn Queue.skipped_reply(mut q: Queue) -> Update {
+    q.reset_reply()
+    q.notice = "Request skipped during reconnection. Try again when ready."
+    let reply = q.event("Reconnecting", true, false)
+    reply.checking = true
+    move reply
+}
+
+fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, events: std.sync.Channel<Update>)
+    needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+    if !r.limits(q.book.limits) { fail domain.Failure.Incompatible }
+    q.recover()?
+    // A manual retry was consumed by the supervisor, outside the command loop.
+    if q.reconnecting { q.notice = "Reconnected" }
+    if events.send(q.event("Ready", q.reconnecting, false)) is .Err(_) { return }
+    q.reconnecting = false
+    let missed = 0u64
+    let uncertain_limit = ""
+    while !requests.is_closed() {
+        let active = for j in q.book.jobs { if j.live() { break true } } else { false }
+        let wait = if active || missed != 0 { 900000000u64 } else { 5000000000u64 }
+        match requests.recv_timeout(wait) {
+            .Err(.Closed) => break
+            .Ok(req) => {
+                if req.op is .Reconnect { fail domain.Failure.Offline }
+                let ok = false
+                let checking = false
+                let skipped = missed != 0
+                if !skipped {
+                    try { ok = q.handle(mut r, req)? } catch {
+                        domain.Failure.Disk => fail domain.Failure.Disk
+                        err => {
+                            missed = 1
+                            if q.admitted {
+                                ok = true
+                                q.notice = "Links are in the queue. Checking download status."
+                            } else if req.op is .Speed(_) {
+                                uncertain_limit = req.gid.clone()
+                                q.notice = "File limit unconfirmed. Checking the previous limit on reconnect."
+                            } else {
+                                checking = true
+                                q.notice = if err == .Timeout { "Request timed out. Checking status." }
+                                    else { "Checking transfer status. Wait before retrying." }
+                            }
+                        }
+                    }
+                }
+                q.trim_history()?
+                if skipped {
+                    if events.send(q.skipped_reply()) is .Err(_) { break }
+                    continue
+                }
+                if q.notice == "" { q.notice = if ok { "Changes applied" } else { "Check the selection, link or destination and try again." } }
+                let status = if missed == 0 { "Ready" } else { "Reconnecting" }
+                let reply = q.event(status, true, ok)
+                reply.checking = checking
+                if events.send(move reply) is .Err(_) { break }
+            }
+            .Err(.Timeout) => {
+                let ok = false
+                if missed == 0 || r.identify() {
+                    try {
+                        if missed != 0 && !r.limits(q.book.limits) { fail domain.Failure.Offline }
+                        q.refresh(mut r)?
+                        // A lost reply may have changed the running helper. Only
+                        // restore the affected live attempt in this same session.
+                        if uncertain_limit != "" {
+                            for j in q.book.jobs {
+                                if j.gid != uncertain_limit || !j.live() || j.session != r.session { continue }
+                                if !r.file_limit(j.gid, j.limit)? { fail domain.Failure.Offline }
+                                q.notice = "Restored the previous file limit."
+                            }
+                            uncertain_limit = ""
+                        }
+                        q.trim_history()?
+                        ok = true
+                    } catch {
+                        domain.Failure.Disk => fail domain.Failure.Disk
+                        err => { if err == .StaleSession { fail err }; ok = false }
+                    }
+                }
+                if ok {
+                    missed = 0
+                    let _ = events.try_send(q.event("Ready", false, false))
+                } else {
+                    missed += 1
+                    let _ = events.try_send(q.event("Reconnecting", false, false))
+                    if missed >= 3 { fail domain.Failure.Offline }
+                }
+            }
+        }
+    }
+    q.book.save()?
+    let _ = r.call("pauseAll", "") ?? std.json.Value.Null
+    for _ in 0..20u64 {
+        let stats = r.call("getGlobalStat", "") ?? break
+        if field(stats, "numActive") == "0" { break }
+        std.time.sleep(std.time.millis(100))
+    }
+    q.refresh(mut r)?
+}
+
+fn Queue.checkpoint(mut q: Queue, clean: bool) needs { Native, sql.Db } fails { domain.Failure } {
+    for i in 0..q.book.jobs.len() {
+        // A paused checkpoint was observed when the engine stopped writing.
+        // Never bless a later substitution when the app closes.
+        if q.book.jobs[i].live() && q.book.jobs[i].state != .Paused {
+            let proof = q.book.jobs[i].file(.Checkpoint)
+            q.book.jobs[i].proof = move proof
+        }
+    }
+    q.book.clean = clean
+    q.book.save()?
+}
+
+fn supervise(profile: str, requests: std.sync.Channel<Request>, events: std.sync.Channel<Update>)
+    needs { Native, sql.Db, sql.sqlite.Sqlite, std.sys.Process, std.sys.Clock } fails { domain.Failure } {
+    let q = Queue { book: load()? }
+    let attempts = 0u64
+    while !requests.is_closed() {
+        if attempts >= 3 {
+            q.notice = "Downloads are offline. Reconnect to try again."
+            if events.send(q.event("Offline", true, false)) is .Err(_) { return }
+            let req = requests.recv() ?? return
+            if !(req.op is .Reconnect) { continue }
+            q.reconnecting = true
+            attempts = 0
+        }
+        if attempts != 0 { std.time.sleep(std.time.millis(attempts.to_i64() * 250)) }
+        attempts += 1
+        let bundle = host(1, "", 0)
+        if bundle == "" { fail domain.Failure.Incompatible }
+        let entropy = host(2, "", 0)
+        if entropy.len() != 64 { fail domain.Failure.Disk }
+        let rand = std.num.parse_u64_radix(entropy[0..4], 16) ?? fail domain.Failure.Disk
+        let r = Rpc { port: (49152 + rand % 16384).to_u32(), token: host(2, "", 0) }
+        if r.token.len() != 64 { fail domain.Failure.Disk }
+        let cmd = command(profile, bundle, r)?
+        // The OS discards both streams. Untrusted engine output never fills
+        // a pipe, enters the crash diagnostics or blocks graceful shutdown.
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(cmd, opts) ?? { let _ = host(4, "", 0); continue }
+        r.pid = child.pid()
+        let marked = host(7, "${r.pid}", 0) != ""
+        let ready = false
+        if marked {
+            for _ in 0..80u64 {
+                std.time.sleep(std.time.millis(50))
+                if (child.try_wait() ?? break) is .Some(_) || requests.is_closed() { break }
+                if r.identify() { ready = true; break }
+            }
+        }
+        if host(4, "", 0) == "" { ready = false }
+        let fault: Option<domain.Failure> = .None
+        let clean = false
+        if ready {
+            let timer = std.time.Timer.start()
+            try { q.serve(mut r, requests, events)? } catch { e => fault = .Some(e) }
+            if timer.elapsed_ms() > 30000 { attempts = 0 }
+            if (child.try_wait() ?? .Some(std.sys.Exit.Unknown)) is .None {
+                let ack = r.call("shutdown", "") ?? std.json.Value.Null
+                if ack.as_str() == .Some("OK") {
+                    clean = (child.wait_within(7000000000) ?? .None) is .Some(_)
+                }
+            }
+        }
+        child.abort()
+        if marked { let _ = host(8, "", 0) }
+        if ready {
+            if fault is .Some(.Disk) { fail domain.Failure.Disk }
+            q.checkpoint(clean && requests.is_closed())?
+            if requests.is_closed() { return }
+            q.notice = "Helper stopped. Transfers will stay paused."
+            let _ = events.try_send(q.event("Reconnecting", true, false))
+        }
+    }
+}
+
+pub fn worker(requests: std.sync.Channel<Request>, events: std.sync.Channel<Update>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Stdio, Native } {
+    defer events.close()
+    {
+        let profile = host(0, "", 0)
+        if profile == "" {
+            let _ = events.send(Update { status: "Unavailable", notice: "Profile locked or unavailable. Close other copies and reopen Downfyn." })
+            return
+        }
+        defer { let _ = host(5, "", 0) }
+        let db = join(profile, "queue.db")
+        try {
+            provide { sql.sqlite.Open(db, readers: 0) } {
+                supervise(profile, requests, events)?
+            }
+        } catch {
+            domain.Failure.Incompatible => {
+                let _ = events.send(Update { status: "Incompatible engine", notice: "Check the installed helper and trust bundle, then reopen Downfyn." })
+            }
+            _ => {
+                std.sys.Stdio.eprintln("Queue storage is unavailable")
+                let _ = events.send(Update { status: "Unavailable", notice: "Could not save the queue. Check storage and reopen Downfyn." })
+                return
+            }
+        }
+    }
+}

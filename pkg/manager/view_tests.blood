@@ -1,0 +1,948 @@
+namespace manager
+
+test "batch editor retains mixed input, marks errors and never infers consent" {
+    let m = Model { page: .Add, folder: "/folder" }
+    m.draft("")
+    m.import_links("https://127.0.0.1/a\r\nftp://127.0.0.1/b\nhttps://127.0.0.1/a")
+    assert m.drafts.len() == 3 && m.problem(0) == ""
+    assert m.problem(1) != "" && m.problem(2) == "Duplicate link"
+    assert m.drafts[0].name == "download-1.bin" && !m.drafts[0].remember
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 840.0, 680.0)
+    let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, { state, mut v => draw(.Main, state, mut v) })
+    assert scene.rect_of(ui.key("root").child("tools").child("paste")) is .Some(_)
+    scene.close()
+}
+
+test "queue search and selection are keyed by job, even when the order changes" {
+    let a = transfer.Record { id: 1, gid: "0000000000000001", name: "résumé", folder: "/a", label: "HTTP", state: .Running }
+    let b = transfer.Record { id: 2, gid: "0000000000000002", name: "second", folder: "/a", label: "HTTPS", state: .Paused }
+    let m = Model { selected: 2, data: transfer.Update { rows: [a.clone(), b.clone()] } }
+    m.query = "SECOND"
+    assert m.matches().len() == 1 && m.matches()[0] == 1
+    receive(mut m, transfer.Update { rows: [b.clone(), a.clone()] })
+    assert m.matches()[0] == 0
+    assert m.current() is .Some(j) && j.name == "second"
+    assert !metrics(a).contains("left") && metrics(a).contains("unknown")
+}
+
+test "backpressure retains unsubmitted links" {
+    let m = Model { data: transfer.Update { status: "Ready" } }
+    m.draft("https://127.0.0.1/file")
+    let ch = std.sync.Channel.new<transfer.Request>(1)
+    defer std.sync.Channel.release(move ch)
+    assert ch.try_send(transfer.Request { op: .Clear }) is .Ok(_)
+    m.rejected(0, .Name, "Choose another name.")
+    m.send(.Add(m.drafts.clone(), "/tmp", false), ch)
+    assert !m.pending && m.drafts.len() == 1 && m.message.contains("busy") && m.invalid.is_none()
+}
+
+test "an unverified publication can only be cancelled or started over" {
+    let j = transfer.Record { id: 1, gid: "0000000000000001", name: "test.bin", folder: "/a", label: "HTTPS", state: .Conflict }
+    let m = Model { selected: 1, data: transfer.Update { rows: [j] } }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 840.0, 680.0)
+    let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, { state, mut v => draw(.Main, state, mut v) })
+    let actions = detail_id(1).child("actions")
+    assert scene.rect_of(actions.child("retry")) is .Some(_)
+    assert scene.rect_of(actions.child("cancel")) is .Some(_)
+    for key in ["save", "delete", "resume"] { assert scene.rect_of(actions.child(key)) is .None }
+    scene.close()
+}
+
+test "filter changes clear private edits and reorder follows the selected job across pages" {
+    let rows = Vec.new<transfer.Record>()
+    for i in 1..8u64 {
+        rows.push(transfer.Record { id: i, gid: "0000000000000001", name: "file-${i}", folder: "/folder", label: "HTTP" })
+    }
+    let m = Model { selected: 7, input: "private" }
+    receive(mut m, transfer.Update { rows: rows.clone() })
+    assert m.first == 5 && m.selected == 7
+    m.query = "file-2"
+    m.first = 0
+    m.choose_first()
+    assert m.selected == 2 && m.input == ""
+}
+
+test "search and redraw stay bounded with a large synthetic queue" {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        let m = Model { selected: 1 }
+        for i in 1..11001u64 {
+            let state: transfer.State = if i <= 10 { .Running } else if i <= 1000 { .Queued } else { .Completed }
+            m.data.rows.push(transfer.Record { id: i, gid: "0000000000000001", name: "file-${i}.bin",
+                folder: "/fixture", label: "HTTPS", state, bytes: 512, total: 1024, speed: 64 })
+        }
+        let host = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, 840.0, 680.0)
+        let samples = Vec.new<u64>()
+        for i in 0..41u64 {
+            let start = std.time.Timer.start()
+            m.filter = if i % 2 == 0 { .Active } else { .All }
+            m.query = if i % 2 == 0 { "" } else { "file-1" }
+            m.choose_first()
+            let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, { state, mut v => draw(.Main, state, mut v) })
+            if i > 0 { samples.push(start.elapsed_ns()) }
+            assert m.selected == 1
+        }
+        scene.close()
+        samples.sort()
+        std.sys.Stdio.eprintln("Headless search and redraw p95 ${samples[37] / 1000} microseconds")
+        assert samples[37] < 100000000
+    }
+}
+
+fn sample(id: u64, state: transfer.State) -> transfer.Record {
+    transfer.Record { id, gid: "000000000000000${id}", name: "file-${id}.bin", folder: "/folder",
+        label: "HTTPS", state, bytes: 512, total: 1024 }
+}
+
+test "manual reconnect unlocks the next command and loads the saved preferences only once" {
+    let m = Model { data: transfer.Update { status: "Offline" } }
+    let ch = std.sync.Channel.new<transfer.Request>(3)
+    defer std.sync.Channel.release(move ch)
+    m.send(.Reconnect, ch)
+    assert m.pending
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, notice: "Reconnected",
+        folder: "/saved", limits: transfer.Limits { jobs: 8, speed: 40 } })
+    assert !m.pending && m.jobs == "8" && m.speed == "40" && m.folder == "/saved"
+    m.send(.Limits(transfer.Limits {}), ch)
+    assert m.pending
+    receive(mut m, transfer.Update { status: "Unavailable", notice: "Restart" })
+    assert !m.pending && m.announce == "Restart" && m.jobs == "8"
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, { state, mut v => draw(.Main, state, mut v) })
+    assert scene.rect_of(ui.key("root").child("bar").child("retry")) is .None
+    scene.close()
+}
+
+test "late replies leave new pages alone and a pending batch stays frozen until rejection" {
+    let m = Model { page: .Queue, data: transfer.Update { status: "Ready" } }
+    let req = std.sync.Channel.new<transfer.Request>(4)
+    defer std.sync.Channel.release(move req)
+    let events = std.sync.Channel.new<transfer.Update>(1)
+    defer std.sync.Channel.release(move events)
+    let cmds = ui.Cmds.new<Msg>()
+    m.send(.Clear, req)
+    m.show(.Add)
+    m.change_link(0, "http://127.0.0.1/source")
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, accepted: true })
+    assert m.page == .Add && m.drafts.len() == 1
+    m.folder = "/test"
+    m.show(.Review)
+    update(mut m, .Submit(true), mut cmds, req, events)
+    update(mut m, .Back, mut cmds, req, events)
+    update(mut m, .Append, mut cmds, req, events)
+    assert m.page == .Review && m.drafts.len() == 1 && m.submitting
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, notice: "Choose a free filename.", rejected_link: .Some(0) })
+    assert m.page == .Add && !m.submitting && m.drafts.len() == 1
+    assert m.announce.contains("filename") && m.error
+    update(mut m, .Append, mut cmds, req, events)
+    assert m.drafts.len() == 2
+}
+
+test "paste retains prepared names and digests, clears consent and counts only nonblank lines" {
+    let m = Model { data: transfer.Update { next: 8 } }
+    m.draft("")
+    assert m.pristine() && m.drafts[0].name == "download-8.bin"
+    m.drafts[0].name = "chosen.bin"
+    m.drafts[0].checksum = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+    m.import_document("<not-valid/>")
+    assert m.message.contains("empty form")
+    m.import_links("https://127.0.0.1/one")
+    assert m.drafts[0].name == "chosen.bin" && m.drafts[0].checksum.len() == 64 && m.problem(0) == ""
+    m.drafts[0].remember = true
+    m.change_link(0, "https://127.0.0.1/two")
+    assert !m.drafts[0].remember
+    m.drafts[0].bearer = "test"
+    m.change_link(0, "https://127.0.0.1/three")
+    assert m.drafts[0].bearer == "" && m.drafts[0].checksum.len() == 64
+    let text = ""
+    for i in 0..63u64 { text.push("http://127.0.0.1/${i}\n\n") }
+    m.import_links(text)
+    assert m.drafts.len() == 64
+    m.import_links("http://127.0.0.1/too-many")
+    assert m.announce.contains("64") && m.drafts.len() == 64
+    let _ = m.drafts.try_remove(0)
+    m.draft("http://127.0.0.1/new")
+    assert m.problem(63) == ""
+    m.import_links("  ")
+    assert m.announce.contains("clipboard")
+}
+
+test "selected job stays stable across filter changes driven by the worker and paging bounds" {
+    let m = Model { filter: .Active, selected: 3, item_speed: "12" }
+    for i in 1..7u64 { m.data.rows.push(sample(i, .Running)) }
+    m.page_by(false)
+    assert m.selected == 3 && m.item_speed == "12"
+    let data = m.data.clone()
+    data.rows[2].state = .Paused
+    receive(mut m, move data)
+    assert m.selected == 3 && m.outside_filter && m.current() is .Some(j) && j.state == .Paused
+    m.reset_filter()
+    assert !m.outside_filter && m.selected == 3
+    m.query = "file-6"
+    m.choose_first()
+    m.reset_filter()
+    assert m.first == 5 && m.selected == 6
+    m.input = "edited"
+    m.page_by(true)
+    assert m.selected == 6 && m.input == "edited"
+    m.filter = .Attention
+    m.data.rows[0].state = .Conflict
+    m.data.rows[1].state = .Failed
+    assert m.matches().len() == 2
+}
+
+test "an accepted add initializes the new limit, and progress snapshots preserve edits" {
+    let m = Model { selected: 1, pending_job: 1, pending_page: .Some(.Review), page: .Review,
+        pending: true, submitting: true, item_speed: "48" }
+    let a = sample(1, .Paused)
+    a.limit = 48
+    receive(mut m, transfer.Update { status: "Ready", rows: [a, sample(2, .Paused)], acknowledged: true, accepted: true })
+    assert m.selected == 2 && m.item_speed == "0"
+    m.item_speed = "15"
+    receive(mut m, transfer.Update { status: "Ready", rows: m.data.rows.clone() })
+    assert m.item_speed == "15"
+}
+
+test "progress and validation announcements are useful, bounded and private" {
+    let m = Model { selected: 1, folder: "/folder", data: transfer.Update { rows: [sample(1, .Running)], status: "Ready" } }
+    m.maybe_announce()
+    assert m.announce.contains("50 percent")
+    m.announce = ""
+    m.maybe_announce()
+    assert m.announce == ""
+    m.show(.Add)
+    m.change_link(0, "http://127.0.0.1/private")
+    m.drafts[0].checksum = "wrong"
+    m.show(.Review)
+    assert m.page == .Add && m.options == .Some(0)
+    assert m.focus == ui.key("root").index(0).child("checksum")
+    assert m.announce.contains("SHA-256") && !m.announce.contains("private")
+}
+
+test "readable units preserve low speeds, time and filename distinctions" {
+    let j = sample(1, .Running)
+    j.speed = 1023
+    j.total = 4294967296
+    assert metrics(j).contains("1023 B/s") && metrics(j).contains("4 GiB")
+    assert eta(3900) == "1h 5m" && eta(61) == "1m 1s"
+    assert short("履歴書-写真-2026-個人用ファイル-一番目.jpg", 18).ends_with("一番目.jpg")
+    assert short("very-very-long-prefix-and-first.csv", 22) != short("very-very-long-prefix-and-second.bin", 22)
+}
+
+fn test_draw(m: Model, mut v: ui.View<Msg>) { draw(.Main, m, mut v) }
+
+fn test_event(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let req = std.sync.Channel.new<transfer.Request>(2)
+    defer std.sync.Channel.release(move req)
+    let events = std.sync.Channel.new<transfer.Update>(1)
+    defer std.sync.Channel.release(move events)
+    update(mut m, move msg, mut cmds, req, events)
+    move cmds
+}
+
+test "page keys scroll without changing records and Tab reaches the revealed actions" {
+    for page in [Page.Queue, .Add] {
+        let m = Model { page, selected: 1, options: .Some(0), data: transfer.Update { status: "Ready" } }
+        for i in 1..7u64 { m.data.rows.push(sample(i, .Paused)) }
+        for i in 0..4u64 { m.draft("https://127.0.0.1/${i}") }
+        let host = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+        let text = ui.OutlineText { advance: 7.0 }
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        let key = if page == .Queue { detail_id(1).child("actions").child("resume") }
+            else { ui.key("root").child("submit").child("review") }
+        for _ in 0..2u64 {
+            scene.input_with(mut m, .Key { key: .PageDown }, test_draw, test_event)
+            reveal_control(mut m, mut scene)
+            let _ = scene.step_with(m, mut host, text, test_draw)
+        }
+        assert scene.scroll_of(ui.key("root")) > 0.0
+        assert m.selected == 1 && m.first == 0 && m.batch_first == 0
+        let found = false
+        for _ in 0..32u64 {
+            scene.input_with(mut m, .Key { key: .Tab }, test_draw, test_event)
+            if scene.focused() == key { found = true; break }
+        }
+        assert found
+        scene.close()
+    }
+}
+
+test "review errors reveal an offscreen checksum even on a small window" {
+    let m = Model { page: .Add, folder: "/fixture" }
+    for i in 0..4u64 { m.draft("https://127.0.0.1/${i}") }
+    m.drafts[3].checksum = "bad"
+    m.show(.Review)
+    assert m.batch_first == 2 && m.options == .Some(3)
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    for _ in 0..3u64 {
+        let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, test_draw)
+        reveal_control(mut m, mut scene)
+    }
+    assert scene.focused() == ui.key("root").index(3).child("checksum")
+    assert scene.rect_of(ui.key("root").index(3).child("hash-error")) is .Some(r) && r.y >= 0.0 && r.y + r.h <= 450.0
+    scene.close()
+}
+
+test "quit protects edited drafts and navigation cannot bypass a confirmation" {
+    let m = Model { page: .Queue }
+    m.show(.Add)
+    let empty = test_event(mut m, .Close, ui.Cmds.new<Msg>())
+    assert !empty.is_empty()
+    m.drafts[0].checksum = "started"
+    let close = test_event(mut m, .Close, ui.Cmds.new<Msg>())
+    assert close.is_empty() && m.page == .Quit
+    for p in [Page.Quit, .Resume, .Delete] {
+        m.page = p
+        m.show(.Settings)
+        assert m.page == p
+    }
+}
+
+test "cancelled attempts omit resume and partial confirmations identify their own target" {
+    let j = sample(1, .Cancelled)
+    j.resumable = true
+    j.proof = "present"
+    let m = Model { selected: 1, data: transfer.Update { rows: [j.clone()] } }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 840.0, 680.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    let actions = detail_id(1).child("actions")
+    assert scene.rect_of(actions.child("resume")) is .None
+    assert scene.rect_of(actions.child("delete")) is .Some(_)
+    m.page = .Delete
+    m.deleting = j.gid.clone()
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    assert scene.rect_of(ui.key("root").child("attempt").child("size")) is .Some(_)
+    m.deleting = "missing"
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    assert scene.rect_of(ui.key("root").child("confirm")) is .None
+    scene.close()
+}
+
+fn act(mut m: Model, move msg: Msg) {
+    let _ = test_event(mut m, move msg, ui.Cmds.new<Msg>())
+}
+
+test "focus waits for presentation and a missing target eventually expires" {
+    let m = Model { data: transfer.Update { status: "Ready" } }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    m.show(.Add)
+    reveal_control(mut m, mut scene)
+    assert !m.focus.is_none()
+    scene.invalidate()
+    for _ in 0..4u64 {
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        reveal_control(mut m, mut scene)
+    }
+    assert scene.focused() == ui.key("root").index(0).child("source").child("url")
+    m.focus = ui.key("absent")
+    for _ in 0..8u64 { reveal_control(mut m, mut scene) }
+    assert m.focus.is_none()
+    scene.close()
+}
+
+test "startup rebases automatic names and merges only untouched preferences" {
+    let m = Model { folder: "/old" }
+    act(mut m, .Jobs("5"))
+    m.show(.Add)
+    m.change_link(0, "https://127.0.0.1/first")
+    m.draft("https://127.0.0.1/second")
+    act(mut m, .Filename(1, "custom.bin"))
+    m.show(.Review)
+    assert m.page == .Add
+    receive(mut m, transfer.Update { status: "Ready", folder: "/new", next: 8,
+        limits: transfer.Limits { jobs: 7, speed: 55, reduced: .Some(false) } })
+    assert m.jobs == "5" && m.speed == "55" && !m.reduced
+    assert m.folder == "/new" && m.drafts[0].name == "download-8.bin" && m.drafts[1].name == "custom.bin"
+    m.show(.Review)
+    assert m.page == .Review
+}
+
+test "discard needs confirmation and creates a clean importable draft" {
+    let m = Model { page: .Add, drafts: [transfer.Draft { url: "https://127.0.0.1/a", name: "from-meta", imported: true }] }
+    act(mut m, .Discard)
+    act(mut m, .Back)
+    assert m.page == .Add && m.drafts[0].imported
+    act(mut m, .Discard)
+    act(mut m, .ConfirmDiscard)
+    assert m.page == .Add && m.pristine() && m.options == .None && m.batch_first == 0
+}
+
+test "matching filters retain edits and late speed replies respect new edits" {
+    let m = Model { selected: 2, data: transfer.Update { status: "Ready", rows: [sample(1, .Running), sample(2, .Running)] } }
+    act(mut m, .ItemSpeed("42"))
+    act(mut m, .FilterBy(.Active))
+    assert m.selected == 2 && m.item_speed == "42"
+    act(mut m, .ApplySpeed)
+    act(mut m, .Select(1))
+    act(mut m, .Select(2))
+    let reply = m.data.clone()
+    reply.acknowledged = true
+    reply.accepted = true
+    reply.rows[1].limit = 42
+    receive(mut m, reply.clone())
+    assert m.item_speed == "42" && m.focus.is_none()
+    act(mut m, .ApplySpeed)
+    act(mut m, .ItemSpeed("17"))
+    receive(mut m, move reply)
+    assert m.item_speed == "17" && m.focus.is_none()
+    act(mut m, .FilterBy(.Paused))
+    assert m.selected == 0 && m.item_speed == "0"
+}
+
+test "validation targets the rejected input and clears when corrected" {
+    let m = Model { folder: "/folder", data: transfer.Update { status: "Ready" } }
+    m.show(.Add)
+    m.change_link(0, "https://127.0.0.1/test")
+    m.show(.Review)
+    act(mut m, .Submit(false))
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, rejected_link: .Some(0),
+        rejected_field: .Link, notice: "Link already in queue" })
+    assert m.invalid == ui.key("root").index(0).child("source").child("url") && m.focus == m.invalid
+    act(mut m, .Link(0, "https://127.0.0.1/new"))
+    assert m.message == "" && !m.error
+    act(mut m, .Send(.Rename("")))
+    assert m.error && !m.pending && m.focus == detail_id(0).child("rename")
+}
+
+test "recovery edits belong to a specific attempt and are protected on close" {
+    let m = Model { selected: 1, data: transfer.Update { status: "Ready", rows: [sample(1, .NeedsSource)] } }
+    act(mut m, .Replacement("private"))
+    act(mut m, .Close)
+    assert m.page == .Quit
+    act(mut m, .Back)
+    act(mut m, .Send(.Clear))
+    let reply = m.data.clone()
+    reply.acknowledged = true
+    reply.accepted = true
+    receive(mut m, reply.clone())
+    assert m.input == "private"
+    reply.rows[0].gid = "0000000000000002"
+    reply.rows[0].state = .Running
+    receive(mut m, move reply)
+    assert m.input == ""
+}
+
+test "committed actions cannot be dismissed and stale resume prompts expire" {
+    let m = Model { selected: 1, data: transfer.Update { status: "Ready", rows: [sample(1, .Paused)] } }
+    act(mut m, .Resume)
+    assert m.page == .Resume
+    let reply = m.data.clone()
+    reply.rows[0].state = .Interrupted
+    receive(mut m, reply.clone())
+    assert m.page == .Queue && m.message.contains("resume")
+    act(mut m, .Delete("0000000000000001"))
+    act(mut m, .Send(.Delete(m.deleting.clone())))
+    act(mut m, .Back)
+    assert m.confirming_request() && m.page == .Delete
+    reply.acknowledged = true
+    receive(mut m, move reply)
+    assert !m.confirming_request()
+    act(mut m, .Back)
+    assert m.page == .Queue
+}
+
+test "a paused attempt without a reusable link can resume but cannot replay credentials" {
+    let m = Model { selected: 1, data: transfer.Update { status: "Ready",
+        missing_sources: [1], rows: [sample(1, .Paused)] } }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 840.0, 680.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    let actions = detail_id(1).child("actions")
+    assert scene.rect_of(actions.child("resume")) is .Some(_) && scene.rect_of(actions.child("retry")) is .None
+    act(mut m, .Resume)
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    assert scene.rect_of(ui.key("root").child("confirm")) is .Some(_)
+    assert scene.rect_of(ui.key("root").child("fresh")) is .None
+    scene.close()
+}
+
+test "an unrelated completion preserves validation and startup preserves form focus" {
+    let m = Model { folder: "/test" }
+    m.show(.Add)
+    let field = ui.key("root").index(0).child("source").child("url")
+    receive(mut m, transfer.Update { status: "Ready", rows: [sample(1, .Running)] })
+    assert m.focus == field
+    m.change_link(0, "https://127.0.0.1/new")
+    m.rejected(0, .Link, "Link already queued")
+    receive(mut m, transfer.Update { status: "Ready", notice: "Saved one", rows: [sample(1, .Completed)] })
+    assert m.invalid == field && m.validation_text == "Link already queued" && m.announce == "Saved one"
+    act(mut m, .Link(0, "https://127.0.0.1/two"))
+    assert m.invalid.is_none() && m.message == "Saved one"
+}
+
+test "reconnect on a confirmation does not pretend the user confirmed" {
+    let m = Model { selected: 1, data: transfer.Update { status: "Offline", rows: [sample(1, .Paused)] } }
+    for page in [Page.Delete, .Resume] {
+        m.page = page
+        m.deleting = m.data.rows[0].gid.clone()
+        m.resume_gid = m.deleting.clone()
+        act(mut m, .Send(.Reconnect))
+        assert m.pending && !m.confirming_request()
+        act(mut m, .Back)
+        assert m.page == .Queue
+        receive(mut m, transfer.Update { status: "Offline", rows: [sample(1, .Paused)] })
+    }
+}
+
+test "a terminal failure preserves the batch for recovery or confirmed discard" {
+    let m = Model { folder: "/test", data: transfer.Update { status: "Ready" } }
+    m.show(.Add)
+    m.change_link(0, "https://127.0.0.1/new")
+    m.show(.Review)
+    act(mut m, .Submit(true))
+    receive(mut m, transfer.Update { status: "Unavailable", notice: "Reopen" })
+    assert !m.pending && m.page == .Add && m.drafts.len() == 1
+    m.show(.Review)
+    assert m.page == .Add
+    act(mut m, .Back)
+    m.show(.Add)
+    assert m.page == .Add && m.drafts.len() == 1
+    act(mut m, .Discard)
+    act(mut m, .ConfirmDiscard)
+    m.show(.Add)
+    assert m.page == .Queue && m.drafts.len() == 0
+}
+
+test "reply focus follows a removed command and cancellation retires its recovery edit" {
+    let m = Model { selected: 1, input: "memory only", data: transfer.Update { status: "Ready", rows: [sample(1, .NeedsSource)] } }
+    act(mut m, .Send(.Cancel))
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, accepted: true, rows: [sample(1, .Cancelled)] })
+    assert m.input == "" && m.focus == row_id(1)
+    m.show(.Settings)
+    act(mut m, .Save)
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, accepted: true, rows: [sample(1, .Cancelled)] })
+    assert m.focus == ui.key("root").child("filters").child("search")
+}
+
+test "activating row five reveals its actions and announces the job without stealing focus" {
+    let m = Model { selected: 1, data: transfer.Update { status: "Ready" } }
+    for i in 1..7u64 { m.data.rows.push(sample(i, .Running)) }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    let key = row_id(5)
+    scene.input_with(mut m, .Focus { id: key }, test_draw, test_event)
+    scene.input_with(mut m, .Activate { id: key }, test_draw, test_event)
+    for _ in 0..4u64 {
+        reveal_control(mut m, mut scene)
+        let _ = scene.step_with(m, mut host, text, test_draw)
+    }
+    assert m.selected == 5 && m.announce.contains("file-5.bin") && scene.focused() == key
+    assert scene.rect_of(key) is .Some(row) && row.y >= 0.0
+    assert scene.rect_of(detail_id(5).child("actions").child("pause")) is .Some(r) && r.y + r.h <= 450.0
+    m.page_by(true)
+    assert m.announce.contains("file-6.bin")
+    scene.close()
+}
+
+test "leading zeros compare numerically with saved settings" {
+    let m = Model { page: .Settings, jobs: "03", speed: "0055",
+        data: transfer.Update { status: "Ready", limits: transfer.Limits { jobs: 3, speed: 55 } } }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    let marker = ui.key("root").child("limits").child("unsaved")
+    assert scene.rect_of(marker) is .None
+    m.speed = ""
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    assert scene.rect_of(marker) is .Some(_)
+    scene.close()
+}
+
+test "an admitted batch stays in the queue during helper recovery" {
+    let m = Model { page: .Review, data: transfer.Update { status: "Ready" }, folder: "/folder" }
+    m.draft("http://127.0.0.1/one")
+    m.draft("http://127.0.0.1/two")
+    act(mut m, .Submit(true))
+    receive(mut m, transfer.Update { status: "Reconnecting", acknowledged: true, accepted: true,
+        rows: [sample(1, .Submitting), sample(2, .Submitting)], notice: "Links are in the queue. Checking download status." })
+    assert m.page == .Queue && m.selected == 2 && m.drafts.len() == 0 && !m.pending
+    assert m.announce.contains("in the queue")
+    receive(mut m, transfer.Update { status: "Ready", rows: [sample(1, .Interrupted), sample(2, .Interrupted)] })
+    assert m.page == .Queue && m.drafts.len() == 0 && m.selected == 2
+}
+
+test "terminal failure closes untouched Add and Clear returns focus to Search" {
+    let m = Model { selected: 1, data: transfer.Update { status: "Ready", rows: [sample(1, .Completed)] } }
+    act(mut m, .Send(.Clear))
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, accepted: true })
+    assert m.focus == ui.key("root").child("filters").child("search")
+    m.show(.Add)
+    assert m.pristine()
+    receive(mut m, transfer.Update { status: "Unavailable" })
+    assert m.page == .Queue && m.drafts.len() == 0
+    m.show(.Add)
+    assert m.page == .Queue
+}
+
+test "offline updates and reconnect keep the current filename warning visible" {
+    let m = Model { page: .Add, initialized: true, folder: "/test", data: transfer.Update { status: "Ready" } }
+    for i in 0..4u64 { m.draft("https://127.0.0.1/fixture-${i}") }
+    m.rejected(3, .Name, "Choose another name.")
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let key = ui.key("root").index(3).child("name-error")
+    let name = ""
+    for _ in 0..230u64 { name.push("a") }
+    for step in 0..5u64 {
+        if step == 1 { receive(mut m, transfer.Update { status: "Ready", notice: "Saved ${name}" }) }
+        if step == 2 { receive(mut m, transfer.Update { status: "Offline", notice: "Reconnect to try again." }) }
+        if step == 3 { act(mut m, .Send(.Reconnect)) }
+        if step == 4 { receive(mut m, transfer.Update { status: "Ready", acknowledged: true, notice: "Reconnected" }) }
+        scene.invalidate()
+        for _ in 0..5u64 {
+            let _ = scene.step_with(m, mut host, text, test_draw)
+            reveal_control(mut m, mut scene)
+        }
+        assert scene.focused() == m.invalid && m.validation_text == "Choose another name."
+        assert scene.rect_of(key) is .Some(r) && r.y >= 0.0 && r.y+r.h <= 450.0
+        if step == 1 { assert m.announce.contains(name) }
+        if step == 2 { assert scene.rect_of(ui.key("root").child("bar").child("retry")) is .Some(_) }
+    }
+    scene.close()
+}
+
+test "the focused job action and its refusal stay visible in a scrolled queue" {
+    for count in [1u64, 5u64, 6u64] {
+        let m = Model { selected: 1, initialized: true, data: transfer.Update { status: "Ready" } }
+        for i in 0..count { m.data.rows.push(sample(i+1, .Running)) }
+        let host = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+        let text = ui.OutlineText { advance: 7.0 }
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        scene.input_with(mut m, .Key { key: .PageDown }, test_draw, test_event)
+        reveal_control(mut m, mut scene)
+        act(mut m, .ItemSpeed("9999999"))
+        act(mut m, .ApplySpeed)
+        scene.invalidate()
+        for _ in 0..6u64 {
+            let _ = scene.step_with(m, mut host, text, test_draw)
+            reveal_control(mut m, mut scene)
+        }
+        assert scene.focused() == m.invalid
+        let data = m.data.clone()
+        data.status = "Reconnecting"
+        receive(mut m, move data)
+        let actions = detail_id(1).child("actions")
+        let pause = actions.child("pause")
+        for _ in 0..8u64 {
+            scene.input_with(mut m, .Key { key: .Tab, mods: ui.Mods { shift: true } }, test_draw, test_event)
+            if scene.focused() == pause { break }
+        }
+        assert scene.focused() == pause
+        scene.input_with(mut m, .Key { key: .Enter }, test_draw, test_event)
+        scene.invalidate()
+        for _ in 0..6u64 {
+            let _ = scene.step_with(m, mut host, text, test_draw)
+            reveal_control(mut m, mut scene)
+        }
+        assert scene.focused() == pause && !m.pending && m.item_speed == "9999999"
+        assert m.message.contains("Wait for the engine") && m.announce == m.message
+        assert scene.rect_of(pause) is .Some(button) && button.y >= 0.0 && button.y+button.h <= 450.0
+        assert scene.rect_of(detail_id(1).child("refusal")) is .Some(r) && r.y >= 0.0 && r.y+r.h <= 450.0 && r.x+r.w <= 720.0
+        assert scene.rect_of(ui.key("root").child("message")) is .None
+        let ready = m.data.clone()
+        ready.status = "Ready"
+        receive(mut m, move ready)
+        scene.invalidate()
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        assert !m.pending && m.message == "" && m.announce == "" && m.item_speed == "9999999"
+        assert scene.focused() == pause && scene.rect_of(detail_id(1).child("refusal")) is .None
+        scene.input_with(mut m, .Key { key: .Enter }, test_draw, test_event)
+        assert m.pending && m.operation == .Pause
+        act(mut m, .ApplySpeed)
+        assert !m.invalid.is_none()
+        scene.close()
+    }
+}
+
+test "keyboard reconnect returns to the invalid field unless the user has moved on" {
+    let retry = ui.key("root").child("bar").child("retry")
+    let queue = ui.key("root").child("bar").child("queue")
+    for moved in [false, true] {
+        let m = Model { page: .Add, initialized: true, folder: "/test", data: transfer.Update { status: "Offline" } }
+        m.draft("https://127.0.0.1/one")
+        m.rejected(0, .Name, "Choose another name.")
+        let host = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+        let text = ui.OutlineText { advance: 7.0 }
+        for _ in 0..5u64 {
+            let _ = scene.step_with(m, mut host, text, test_draw)
+            reveal_control(mut m, mut scene)
+        }
+        assert scene.focused() == m.invalid
+        for _ in 0..24u64 {
+            scene.input_with(mut m, .Key { key: .Tab, mods: ui.Mods { shift: true } }, test_draw, test_event)
+            if scene.focused() == retry { break }
+        }
+        assert scene.focused() == retry
+        scene.input_with(mut m, .Key { key: .Enter }, test_draw, test_event)
+        assert m.pending && m.operation == .Reconnect
+        if moved { scene.input_with(mut m, .Focus { id: queue }, test_draw, test_event) }
+        for ready in [false, true] {
+            if ready { receive(mut m, transfer.Update { status: "Ready", acknowledged: true, notice: "Reconnected" }) }
+            scene.invalidate()
+            for _ in 0..6u64 {
+                let _ = scene.step_with(m, mut host, text, test_draw)
+                reveal_control(mut m, mut scene)
+            }
+            assert !m.invalid.is_none()
+            if moved { assert scene.focused() == queue }
+            else {
+                assert scene.focused() == m.invalid
+                assert scene.rect_of(m.invalid) is .Some(r) && r.y >= 0.0 && r.y+r.h <= 450.0
+            }
+        }
+        scene.close()
+    }
+}
+
+test "a delayed rejection follows the unchanged draft once without interrupting Settings" {
+    let m = Model { page: .Review, initialized: true, folder: "/folder", data: transfer.Update { status: "Ready" } }
+    for i in 0..4u64 { m.draft("https://127.0.0.1/test-${i}") }
+    m.batch_first = 2
+    act(mut m, .Submit(false))
+    m.show(.Settings)
+    act(mut m, .Jobs("0"))
+    act(mut m, .Save)
+    let field = m.invalid
+    receive(mut m, transfer.Update { status: "Ready", acknowledged: true, rejected_link: .Some(0),
+        rejected_field: .Name, notice: "Choose another name." })
+    assert m.page == .Settings && !field.is_none() && m.invalid == field && m.focus == field
+    let edited = m.clone()
+    act(mut edited, .Filename(0, "fixed.bin"))
+    assert edited.deferred.is_none()
+    let discarded = m.clone()
+    discarded.clear_drafts()
+    assert discarded.deferred.is_none()
+    let accepted = m.clone()
+    accepted.submitting = true
+    receive(mut accepted, transfer.Update { status: "Ready", acknowledged: true, accepted: true })
+    assert accepted.deferred.is_none()
+    m.show(.Add)
+    assert m.deferred.is_none() && m.batch_first == 0 && m.validation_text == "Choose another name."
+    assert m.focus == ui.key("root").index(0).child("output").child("name")
+    m.show(.Queue)
+    m.show(.Add)
+    assert m.invalid.is_none() && m.drafts.len() == 4
+}
+
+test "a refused restart explains the problem beside its action only on the same attempt" {
+    let m = Model { selected: 1, initialized: true, data: transfer.Update { status: "Ready" } }
+    for i in 1..6u64 { m.data.rows.push(sample(i, .Interrupted)) }
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    let retry = detail_id(1).child("actions").child("retry")
+    scene.input_with(mut m, .Key { key: .PageDown }, test_draw, test_event)
+    reveal_control(mut m, mut scene)
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    scene.input_with(mut m, .Focus { id: retry }, test_draw, test_event)
+    scene.input_with(mut m, .Key { key: .Enter }, test_draw, test_event)
+    assert m.pending
+    let reply = m.data.clone()
+    reply.acknowledged = true
+    reply.notice = "Check the destination folder. If a file with this name already exists, move it before starting over."
+    let other = m.clone()
+    other.select(2)
+    receive(mut other, reply.clone())
+    assert other.refused_control.is_none()
+    let newer = m.clone()
+    let changed = reply.clone()
+    changed.rows[0].gid = "aaaaaaaaaaaaaaaa"
+    receive(mut newer, move changed)
+    assert newer.refused_control.is_none()
+    let away = m.clone()
+    away.show(.Settings)
+    receive(mut away, reply.clone())
+    assert away.refused_control.is_none() && away.page == .Settings
+    receive(mut m, move reply)
+    scene.invalidate()
+    for _ in 0..6u64 {
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        reveal_control(mut m, mut scene)
+    }
+    assert m.announce.contains("destination") && scene.focused() == retry
+    let refresh = m.data.clone()
+    refresh.acknowledged = false
+    receive(mut m, move refresh)
+    assert m.refused_control == retry && m.message.contains("destination")
+    assert scene.rect_of(retry) is .Some(button) && button.y >= 0.0 && button.y+button.h <= 450.0
+    assert scene.rect_of(detail_id(1).child("refusal")) is .Some(r) && r.y >= 0.0 && r.y+r.h <= 450.0
+    assert scene.rect_of(ui.key("root").child("message")) is .None
+    m.select(2)
+    assert m.refused_control.is_none() && m.message == ""
+    scene.close()
+}
+
+test "a failed Resume that closes its prompt keeps the explanation on the queue page" {
+    let job = sample(1, .Interrupted)
+    job.resumable = true
+    let m = Model { selected: 1, initialized: true, data: transfer.Update { status: "Ready", rows: [job] } }
+    act(mut m, .Resume)
+    act(mut m, .Send(.Resume))
+    assert m.page == .Resume && m.pending
+    receive(mut m, transfer.Update { status: "Reconnecting", acknowledged: true, rows: [sample(1, .Submitting), sample(2, .Running),
+        sample(3, .Paused), sample(4, .Running), sample(5, .Paused)] })
+    assert m.page == .Queue && !m.pending && m.message.contains("no longer resume")
+    assert m.refused_control.is_none() && m.announce == m.message
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let _ = scene.step_with(m, mut host, ui.OutlineText { advance: 7.0 }, test_draw)
+    assert scene.rect_of(ui.key("root").child("message")) is .Some(r) && r.y >= 0.0 && r.y+r.h <= 450.0
+    scene.close()
+}
+
+test "automatic recovery retires only temporary feedback and never retries a command" {
+    let m = Model { selected: 1, initialized: true, data: transfer.Update { status: "Ready", rows: [sample(1, .Running)] } }
+    act(mut m, .Send(.Pause))
+    let reply = m.data.clone()
+    reply.status = "Reconnecting"
+    reply.acknowledged = true
+    reply.checking = true
+    reply.notice = "Checking transfer status. Wait before retrying."
+    receive(mut m, move reply)
+    assert m.message == m.data.notice && !m.refused_control.is_none()
+    let ready = m.data.clone()
+    ready.status = "Ready"
+    ready.acknowledged = false
+    ready.checking = false
+    let newer = m.clone()
+    let saved = ready.clone()
+    saved.notice = "Saved another file"
+    receive(mut newer, move saved)
+    assert newer.message == "Saved another file"
+    receive(mut m, move ready)
+    assert m.message == "" && m.refused_control.is_none() && !m.pending
+
+    act(mut m, .Send(.Pause))
+    act(mut m, .Send(.Pause))
+    let refresh = m.data.clone()
+    receive(mut m, move refresh)
+    assert m.pending && m.message.contains("Wait for the engine")
+    receive(mut m, transfer.Update { status: "Reconnecting", acknowledged: true, notice: "Helper stopped. Transfers will stay paused." })
+    receive(mut m, transfer.Update { status: "Ready", notice: "Helper stopped. Transfers will stay paused." })
+    assert m.message.contains("stay paused")
+}
+
+test "skipped Pause and corrected Add are announced once and require an explicit retry" {
+    for batch in [false, true] {
+        let m = Model { selected: 1, initialized: true, data: transfer.Update { status: "Ready", rows: [sample(1, .Running)] } }
+        if batch {
+            m.draft("https://127.0.0.1/corrected")
+            m.page = .Review
+            act(mut m, .Submit(false))
+        } else { act(mut m, .Send(.Pause)) }
+        assert m.pending
+        let notice = "Request skipped during reconnection. Try again when ready."
+        let response = m.data.clone()
+        response.status = "Reconnecting"
+        response.notice = notice.clone()
+        response.checking = true
+        response.acknowledged = true
+        receive(mut m, move response)
+        assert !m.pending && !m.submitting && m.invalid.is_none() && m.deferred.is_none()
+        assert m.message == notice && m.announce == notice
+        if batch { assert m.page == .Review && m.refused_control == ui.key("root").child("submit").child("start") }
+        else { assert m.refused_control == detail_id(1).child("actions").child("pause") }
+        let ready = m.data.clone()
+        ready.status = "Ready"
+        ready.checking = false
+        ready.acknowledged = false
+        receive(mut m, move ready)
+        assert !m.pending && m.announce == "" && m.message == "" && m.refused_control.is_none()
+        assert m.data.rows.len() == 1 && m.data.rows[0].state == .Running
+        if batch { assert m.drafts.len() == 1 && m.drafts[0].url == "https://127.0.0.1/corrected" }
+    }
+}
+
+test "skipped submissions stay visible on the last Review page without stealing focus" {
+    let root = ui.key("root")
+    let target = root.child("submit-refusal")
+    for count in [2u64, 4u64] {
+        let m = Model { page: .Review, initialized: true, folder: "/folder", data: transfer.Update { status: "Ready" } }
+        for i in 0..count {
+            m.draft("https://127.0.0.1/file-${i}")
+            m.drafts[i].mirror = "https://127.0.0.1/mirror-${i}"
+            m.drafts[i].checksum = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+        }
+        m.batch_first = count - 2
+        let host = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+        let text = ui.OutlineText { advance: 7.0 }
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        scene.input_with(mut m, .Key { key: .PageDown }, test_draw, test_event)
+        reveal_control(mut m, mut scene)
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        let button = root.child("submit").child(if count == 2 { "start" } else { "paused" })
+        for _ in 0..20u64 {
+            scene.input_with(mut m, .Key { key: .Tab, mods: ui.Mods { shift: true } }, test_draw, test_event)
+            if scene.focused() == button { break }
+        }
+        assert scene.focused() == button
+        scene.input_with(mut m, .Key { key: .Enter }, test_draw, test_event)
+        assert m.submitting
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        let reply = transfer.Update { status: "Reconnecting", acknowledged: true, checking: true,
+            notice: "Request skipped during reconnection. Try again when ready." }
+        if count == 4 {
+            let earlier = m.clone()
+            act(mut earlier, .PageBy(false))
+            receive(mut earlier, reply.clone())
+            assert earlier.batch_first == 0 && earlier.refused_control.is_none() && earlier.message == reply.notice
+        }
+        receive(mut m, reply.clone())
+        scene.invalidate()
+        for _ in 0..6u64 {
+            let _ = scene.step_with(m, mut host, text, test_draw)
+            reveal_control(mut m, mut scene)
+        }
+        assert scene.focused() == button && !m.pending && m.announce == reply.notice
+        assert scene.rect_of(root.child("message")) is .None
+        assert scene.rect_of(button) is .Some(b) && b.y >= 0.0 && b.y+b.h <= 450.0
+        assert scene.rect_of(target) is .Some(r) && r.y >= 0.0 && r.y+r.h <= 450.0
+        receive(mut m, transfer.Update { status: "Ready", notice: reply.notice.clone() })
+        scene.invalidate()
+        let _ = scene.step_with(m, mut host, text, test_draw)
+        assert scene.rect_of(target) is .None && scene.focused() == button
+        assert m.drafts.len() == count && m.batch_first == count-2 && !m.pending
+        scene.close()
+    }
+}
+
+test "a later focus choice takes precedence over returning to a skipped submission" {
+    let m = Model { page: .Review, initialized: true, folder: "/folder", data: transfer.Update { status: "Ready" } }
+    m.draft("https://127.0.0.1/one")
+    act(mut m, .Submit(false))
+    let host = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<Msg>(1024, 720.0, 450.0)
+    let text = ui.OutlineText { advance: 7.0 }
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    let settings = ui.key("root").child("bar").child("settings")
+    scene.input_with(mut m, .Focus { id: settings }, test_draw, test_event)
+    receive(mut m, transfer.Update { status: "Reconnecting", acknowledged: true, checking: true, notice: "Request skipped." })
+    scene.invalidate()
+    let _ = scene.step_with(m, mut host, text, test_draw)
+    reveal_control(mut m, mut scene)
+    assert m.focus.is_none() && scene.focused() == settings && scene.scroll_of(ui.key("root")) == 0.0
+    scene.close()
+}

@@ -46,5 +46,63 @@ test "rendered controls dispatch without blocking and the field accepts paste wh
     input(mut scene, mut s, mut host, .Resize { width: 400.0, height: 160.0 }, commands, replies)
     input(mut scene, mut s, mut host, .Wheel { x: 50.0, y: 85.0, dy: 100.0 }, commands, replies)
     assert scene.scroll_of(root) > 0.0
+    input(mut scene, mut s, mut host, .Key { key: .PageUp, mods: ui.Mods {} }, commands, replies)
+    assert s.pages == -1.0
+    page(mut scene, mut s)
+    assert scene.scroll_of(root) == 0.0
+    input(mut scene, mut s, mut host, .Key { key: .PageDown, mods: ui.Mods {} }, commands, replies)
+    assert s.pages == 1.0
+    page(mut scene, mut s)
+    assert scene.scroll_of(root) > 0.0 && s.pages == 0.0
+    assert s.pending && commands.try_recv() is .Err(_)
     assert host.core.gpu.error is .None
+}
+
+priv fn check_poll_click(op: u8) {
+    let commands = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move commands)
+    let replies = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move replies)
+    let cmds = ui.Cmds.new<Msg>()
+    for value in [40u8, 100u8] {
+        let s = State { stage: .Running, ticks: 1 }
+        update(mut s, .Tick, mut cmds, commands, replies)
+        assert commands.try_recv() is .Ok(2)
+        assert s.pending && s.polling
+        let click: Msg = match op { 3 => .Action, 11 => .Stall, _ => .Kill }
+        update(mut s, move click, mut cmds, commands, replies)
+        assert s.queued == op && commands.try_recv() is .Err(_)
+        assert replies.try_send(value) is .Ok(_)
+        update(mut s, .Tick, mut cmds, commands, replies)
+        assert !s.polling && s.queued == 0 && s.progress == value
+        if value == 100 {
+            assert s.stage == .Verified && !s.pending
+            assert commands.try_recv() is .Err(_)
+        } else {
+            assert s.stage == .Running && s.pending
+            assert commands.try_recv() is .Ok(sent) && sent == op
+        }
+    }
+}
+
+test "pause, stall and stop during a poll run only if still active" {
+    for op in [3u8, 11u8, 10u8] { check_poll_click(op) }
+}
+
+test "a stalled transfer keeps polling and observes terminal replies" {
+    let commands = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move commands)
+    let replies = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(move replies)
+    let cmds = ui.Cmds.new<Msg>()
+    for value in [100u8, 104u8] {
+        let s = State { stage: .Running, stalled: true, ticks: 1 }
+        update(mut s, .Tick, mut cmds, commands, replies)
+        assert commands.try_recv() is .Ok(2)
+        assert replies.try_send(value) is .Ok(_)
+        update(mut s, .Tick, mut cmds, commands, replies)
+        assert !s.stalled && !s.pending
+        if value == 100 { assert s.stage == .Verified }
+        else { assert s.stage == .Failed }
+    }
 }

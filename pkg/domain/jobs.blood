@@ -39,9 +39,13 @@ pub fn valid_gid(gid: str) -> bool {
     if gid.len() != 16 || gid == "0000000000000000" { return false }
     for i in 0..16u64 {
         let b = gid.byte(i)
-        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102 || b >= 65 && b <= 70) { return false }
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
     }
     true
+}
+
+pub fn Attempt.valid(attempt: Attempt) -> bool {
+    attempt.job != 0 && attempt.session.len() != 0 && valid_gid(attempt.gid)
 }
 
 pub fn allows(phase: Phase, action: Action) -> bool {
@@ -61,9 +65,7 @@ pub fn allows(phase: Phase, action: Action) -> bool {
 
 pub fn Job.issue(mut job: Job, command: Command) -> Result<Request, Failure> {
     if job.phase is .Stopped | .Stopping { return .Err(.Closed) }
-    if job.attempt.job == 0 || job.attempt.session.len() == 0 || !valid_gid(job.attempt.gid) {
-        return .Err(.InvalidInput)
-    }
+    if !job.attempt.valid() { return .Err(.InvalidInput) }
     if command != .Shutdown && command != .Observe && job.pending is .Some(_) { return .Err(.Busy) }
     let valid = match command {
         .AddPaused => allows(job.phase, .Add)
@@ -91,7 +93,17 @@ pub fn Job.accept(mut job: Job, reply: Reply) -> bool {
     match reply.result {
         .Ok(.Snapshot(s)) => {
             if stopping { return false }
-            if s.total is .Some(total) { if s.bytes > total { return false } }
+            if s.total is .Some(total) {
+                if s.bytes > total || (s.status == .Complete && s.bytes != total) { return false }
+            }
+            match job.pending {
+                .Some(.AddPaused) if s.status != .Paused => return false
+                .Some(.Pause) if s.status is .Active | .Waiting => return false
+                .Some(.Resume) if s.status == .Paused => return false
+                .Some(.Cancel) if !(s.status is .Removed | .Complete) => return false
+                .Some(.Move(_)) if s.status != .Waiting => return false
+                _ => {}
+            }
             job.observed = .Some(s)
             job.phase = match s.status {
                 .Active => .Running
@@ -109,8 +121,10 @@ pub fn Job.accept(mut job: Job, reply: Reply) -> bool {
         }
         .Err(e) => {
             job.failure = .Some(e)
+            let refused = e is .InvalidState | .Busy &&
+                job.pending is .Some(.Pause) | .Some(.Resume) | .Some(.Cancel) | .Some(.Move(_))
             job.phase = if stopping { .Stopping }
-                else if e is .Timeout | .Offline | .StaleSession { .Reconnecting }
+                else if refused || e is .Timeout | .Offline | .StaleSession { .Reconnecting }
                 else if e == .Conflict { .Conflict }
                 else { .Failed }
         }

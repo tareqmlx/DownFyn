@@ -1,0 +1,69 @@
+namespace transfer
+
+// A narrow Metalink 4 profile. Parse locally, then send typed drafts through
+// the normal approval flow. No XML, external entities, paths or option maps
+// are handed to the engine. The document is never needed for replay.
+pub fn metalink(text: str) -> Option<Vec<Draft>> {
+    let full = false
+    metalink_checked(text, mut full)
+}
+
+pub fn metalink_checked(text: str, mut full: bool) -> Option<Vec<Draft>> {
+    full = false
+    if text.len() == 0 || text.len() > 65536 { return .None }
+    let scan = xml.Scanner.with_options(xml.Options { max_token_bytes: 8192, max_attributes: 1 })
+    scan.push(std.bytes.of_str(text).view_of())
+    scan.finish()
+    let items = Vec.new<Draft>()
+    let state = ""
+    let d = Draft { url: "", name: "" }
+    let value = ""
+    loop {
+        let step = scan.next() ?? return .None
+        if step is .Eof { break }
+        let .Token { token } = step else { return .None }
+        let buf = scan.buffer()
+        let name = std.bytes.to_str(token.qualified(buf)) ?? return .None
+        if token.kind == .Pi && token.start == 0 && name == "xml" { continue }
+        if token.kind == .Text {
+            let part = std.text.trim(xml.decode(token.content(buf)))
+            if part == "" { continue }
+            if value != "" || !(state == "url" || state == "hash") { return .None }
+            value = move part
+        } else if token.kind == .StartTag {
+            if name == "metalink" && state == "" {
+                let ns = token.attr_qualified(buf, "xmlns") ?? return .None
+                if ns.value(buf) != "urn:ietf:params:xml:ns:metalink" { return .None }
+            } else if name == "file" && state == "metalink" {
+                if items.len() >= 64 { full = true; return .None }
+                let attr = token.attr_qualified(buf, "name") ?? return .None
+                d = Draft { url: "", name: attr.value(buf), imported: true }
+            } else if name == "hash" && state == "file" && d.checksum == "" {
+                let attr = token.attr_qualified(buf, "type") ?? return .None
+                if attr.value(buf) != "sha-256" { return .None }
+            } else if !(name == "url" && state == "file" && d.mirror == "" && token.attr_count == 0) {
+                return .None
+            }
+            state = move name
+        } else if token.kind == .EndTag && name == state {
+            if state == "hash" || state == "url" {
+                if value == "" { return .None }
+                if state == "hash" { d.checksum = value.clone() }
+                else if d.url == "" { d.url = value.clone() }
+                else { d.mirror = value.clone() }
+                value = ""
+                state = "file"
+            } else if state == "file" {
+                if d.problem() != "" { return .None }
+                for old in items {
+                    if d.overlaps(old) || std.text.lower(d.name) == std.text.lower(old.name) { return .None }
+                }
+                items.push(d.clone())
+                state = "metalink"
+            } else if state == "metalink" { state = "done" }
+            else { return .None }
+        } else { return .None }
+    }
+    if state != "done" || items.len() == 0 { return .None }
+    .Some(move items)
+}

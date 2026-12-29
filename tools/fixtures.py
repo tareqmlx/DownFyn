@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import os
 import socketserver
 import re
 import socket
@@ -11,6 +12,7 @@ import subprocess
 import threading
 import time
 
+LARGE_SIZE = (1 << 32) + 37
 PAYLOAD = bytes(range(256)) * 8192
 DIGEST = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
 if sha256(PAYLOAD).hexdigest() != DIGEST:
@@ -31,9 +33,14 @@ subjectAltName=IP:127.0.0.1
 basicConstraints=critical,CA:FALSE
 extendedKeyUsage=serverAuth
 """)
+    # The CLI reads its default config before processing req's -config flag.
+    # Use the private profile for both lookups, including on non-ASCII paths.
+    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+    env.update(OPENSSL_CONF=config.name, HOME=str(directory), TEMP=str(directory),
+               TMP=str(directory), TMPDIR=str(directory))
     subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                    "-days", "2", "-config", config, "-keyout", key, "-out", cert],
-                   timeout=20, check=True, stderr=subprocess.DEVNULL,
+                    "-days", "2", "-config", config.name, "-keyout", key.name, "-out", cert.name],
+                   cwd=directory, env=env, timeout=20, check=True, stderr=subprocess.DEVNULL,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return key, cert
 
@@ -62,19 +69,47 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path
         header = self.headers.get("Range")
         f.log.append((self.server.scheme, path, header))
+        if path == "/private" and f.auth_target:
+            f.authorized = self.headers.get("Authorization") == "Bearer fixture-only"
+            if not f.authorized:
+                self.send_error(401)
+                return
+            self.send_response(302)
+            self.send_header("Location", f.auth_target + "/public")
+            self.send_header("Set-Cookie", "fixture=marker; Path=/; Secure")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.headers.get("Authorization") or self.headers.get("Cookie"):
+            f.leaked = True
+            self.send_error(403)
+            return
+        if path == "/large" and f.large:
+            self.send_response(200)
+            self.send_header("Content-Length", str(LARGE_SIZE))
+            self.end_headers()
+            for offset in range(0, LARGE_SIZE, len(PAYLOAD)):
+                self.wfile.write(PAYLOAD[:LARGE_SIZE - offset])
+            return
         if path in f.redirects:
             self.send_response(302)
+            self.send_header("Connection", "close")
             self.send_header("Location", f.redirects[path])
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if path not in ("/file", "/slow", "/stall", "/unknown", "/empty",
-                        "/no-range", "/interrupt", "/denied"):
+        if re.fullmatch(r"/slow-[0-9]", path):
+            path = "/slow"
+        if path == "/hold" and f.replace_on_retry and sum(p == "/hold" for _, p, _ in f.log) > 1:
+            path = "/file"
+            f.payload = PAYLOAD[::-1]
+        if path not in ("/file", "/slow", "/stall", "/hold", "/unknown", "/empty",
+                        "/no-range", "/interrupt", "/denied", "/public"):
             self.send_error(404)
             return
-        data = b"" if path == "/empty" else PAYLOAD
+        data = b"" if path == "/empty" else f.payload
         start, end = 0, len(data) - 1
-        ranged = header and path != "/no-range"
+        ranged = header and path != "/no-range" and f.ranges
         if ranged:
             match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
             if not match:
@@ -87,6 +122,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(416)
                 return
         self.send_response(206 if ranged else 200)
+        self.send_header("Connection", "close")
         if ranged:
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
         if path != "/no-range":
@@ -105,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not f.release.wait(25):
                         return
                     time.sleep(0.045)
+                if path == "/hold":
+                    if not f.hold.wait(25):
+                        return
                 if path == "/stall" and not f.release.wait(25):
                     return
             chunk = data[offset:min(offset + 16384, end + 1)]
@@ -117,32 +156,34 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Origins(ExitStack):
-    def __init__(self, directory: Path, openssl):
+    def __init__(self, directory: Path, openssl, *, https_only=False, auth=False, large=False):
         super().__init__()
         self.log = []
+        self.authorized = self.leaked = False
+        self.large = large
+        self.replace_on_retry = False
+        self.ranges = True
+        self.payload = PAYLOAD
         self.release = threading.Event()
+        self.hold = threading.Event()
         key, self.ca = certificate(directory, openssl, "fixture")
         _, self.wrong = certificate(directory, openssl, "unrelated")
         with ExitStack() as cleanup:
-            self.http = self.start(cleanup, "http")
+            self.http = None if https_only else self.start(cleanup, "http")
             self.https = self.start(cleanup, "https", key)
-            # An FTP client waits for a greeting. Detect a forbidden connection
-            # even if it sends no HTTP request or FTP command.
-            self.trap = cleanup.enter_context(socket.socket())
-            self.trap.bind(("127.0.0.1", 0))
-            self.trap.listen(1)
-            self.redirects = {
+            self.auth_target = self.start(cleanup, "https", key) if auth else None
+            self.redirects = {} if https_only else {
                 "/relative": "/file",
                 "/same": self.https + "/file",
                 "/upgrade": self.https + "/same",
                 "/downgrade": self.http + "/denied",
-                "/ftp": f"ftp://127.0.0.1:{self.trap.getsockname()[1]}/denied",
                 "/chain": self.https + "/downgrade",
                 "/chain-ftp": self.https + "/ftp",
                 "/credentials": self.https.replace("//", "//user:pass@") + "/denied",
             }
             self.callback(cleanup.pop_all().close)
             self.callback(self.release.set)
+            self.callback(self.hold.set)
 
     def start(self, cleanup, scheme, key=None):
         server = LoopbackServer(("127.0.0.1", 0), Handler)

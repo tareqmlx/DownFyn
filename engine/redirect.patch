@@ -1,6 +1,6 @@
 --- a/src/Request.cc
 +++ b/src/Request.cc
-@@ -143,6 +143,15 @@
+@@ -143,6 +143,17 @@
        redirectedUri = uri::joinUri(currentUri_, uri);
      }
    }
@@ -8,6 +8,8 @@
 +  // or scheduling a connection. Check the *current* scheme on every hop.
 +  uri::UriStruct target;
 +  if (!uri::parse(target, redirectedUri) ||
++      // Internal builds are restricted to local fixtures, including redirects.
++      target.host != "127.0.0.1" ||
 +      (target.protocol != "http" && target.protocol != "https") ||
 +      (getProtocol() == "https" && target.protocol != "https") ||
 +      !target.username.empty() || target.hasPassword) {
@@ -16,3 +18,36 @@
    return parseUri(redirectedUri);
  }
  
+--- a/src/HttpRequestCommand.cc
++++ b/src/HttpRequestCommand.cc
+@@ -93,7 +93,12 @@
+   httpRequest->setRequest(req);
+   httpRequest->setFileEntry(fileEntry);
+   httpRequest->setSegment(segment);
+-  httpRequest->addHeader(option->get(PREF_HEADER));
++  // Downfyn: a per-job bearer header applies only to the original HTTPS
++  // resource. Never forward custom headers on a redirect, even same-origin.
++  if (req->getProtocol() == "https" && req->getRedirectCount() == 0 &&
++      req->getUri() == req->getCurrentUri()) {
++    httpRequest->addHeader(option->get(PREF_HEADER));
++  }
+   httpRequest->setCookieStorage(e->getCookieStorage().get());
+   httpRequest->setAuthConfigFactory(e->getAuthConfigFactory().get());
+   httpRequest->setOption(option.get());
+--- a/src/HttpResponseCommand.cc
++++ b/src/HttpResponseCommand.cc
+@@ -156,5 +156,5 @@
+   // check HTTP status code
+   httpResponse->validateResponse();
+-  httpResponse->retrieveCookie();
++  // Downfyn: never retain Set-Cookie in the engine-wide cookie store.
+ 
+   const auto& httpHeader = httpResponse->getHttpHeader();
+--- a/src/RpcMethodImpl.cc
++++ b/src/RpcMethodImpl.cc
+@@ -1160,4 +1160,5 @@
+   auto result = Dict::g();
+   result->put(KEY_VERSION, PACKAGE_VERSION);
++  result->put("downfynPolicy", "loopback-no-cookie-v1");
+   auto featureList = List::g();
+   for (int feat = 0; feat < MAX_FEATURE; ++feat) {

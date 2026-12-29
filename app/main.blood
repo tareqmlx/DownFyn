@@ -1,7 +1,7 @@
 namespace downfyn
 
 @derive(Copy, Eq) enum Window { Main }
-enum Msg { Tick, Action, Stall, Kill, Edit(str), Quit }
+enum Msg { Tick, Action, Stall, Kill, Edit(str), Page(f32), Quit }
 @derive(Copy, Eq) enum Stage { Ready, Running, Paused, Verified, Failed }
 struct State {
     stage: Stage = .Ready
@@ -11,6 +11,7 @@ struct State {
     queued: u8 = 0
     stalled: bool = false
     note: str = ""
+    pages: f32 = 0.0
     ticks: u64 = 0
     automated: bool = false
     step: u8 = 0
@@ -46,6 +47,8 @@ fn draw(_win: Window, s: State, mut v: ui.View<Msg>) {
     }
     v.scroll("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Quit)
+        v.key(.PageDown, ui.Mods {}, .Page(1.0))
+        v.key(.PageUp, ui.Mods {}, .Page(-1.0))
         v.row("header", ui.Box { align: .Center }) { mut v =>
             v.text("title", "Downfyn", title)
             v.space()
@@ -80,6 +83,7 @@ fn draw(_win: Window, s: State, mut v: ui.View<Msg>) {
 // Each request has exactly one response. During a stall the UI still runs
 // independently and never waits for a worker, process, or network operation.
 fn worker(requests: std.sync.Channel<u8>, events: std.sync.Channel<u8>) needs { std.sys.Stdio } {
+    defer events.close()
     loop {
         let request = requests.recv() ?? break
         let event = bridge.exchange(request)
@@ -91,6 +95,7 @@ fn update(mut s: State, move message: Msg, mut cmds: ui.Cmds<Msg>, requests: std
     let op: u8 = 0
     match move message {
         .Edit(text) => { s.note = move text; return }
+        .Page(direction) => { s.pages += direction; return }
         .Quit => { cmds.quit(); return }
         .Action => op = match s.stage { .Running => 3, .Paused => 4, _ => 9 }
         .Kill if s.stage == .Running => op = 10
@@ -128,7 +133,7 @@ fn update(mut s: State, move message: Msg, mut cmds: ui.Cmds<Msg>, requests: std
                 }
                 if op != 0 { s.step += 1 }
             }
-            if op == 0 && s.stage == .Running && !s.stalled && s.ticks % 2 == 0 { op = 2 }
+            if op == 0 && s.stage == .Running && s.ticks % 2 == 0 { op = 2 }
         }
         _ => return
     }
@@ -141,6 +146,16 @@ fn update(mut s: State, move message: Msg, mut cmds: ui.Cmds<Msg>, requests: std
     }
 }
 
+// Use the scroll view's hit testing and bounds for keyboard paging too.
+fn page(mut scene: ui.Scene<Msg>, mut s: State) {
+    let size = scene.vp()
+    let dy = s.pages * size.h * 0.85
+    s.pages = 0.0
+    scene.input_with(mut s, .Wheel { x: size.w / 2.0, y: size.h / 2.0, dy },
+        { state, mut view => draw(.Main, state, mut view) },
+        { mut _state, move _msg, move cmds => move cmds })
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let s = State { automated: std.sys.Env.arg(0) == .Some("--smoke") }
     let requests = std.sync.Channel.new<u8>(1)
@@ -151,11 +166,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         scope {
             let task = fork { worker(requests, events) }
             let runner = ui.app.Runner.open<Window, Msg>()
-            defer runner.close()
             let recorded = false
             while runner.next(mut s, shell, draw, { mut state, move msg, mut cmds =>
                 update(mut state, move msg, mut cmds, requests, events)
             }) {
+                if s.pages != 0.0 && runner.find_slot(.Main) is .Some(i) {
+                    let leased = runner.take_slot(i)
+                    if move leased is .Some(slot) {
+                        page(mut slot.session.scene, mut s)
+                        runner.restore_slot(i, move slot)
+                        runner.invalidate(.Main)
+                    }
+                }
                 if !recorded && s.automated {
                     if runner.window(.Main) is .Some(info) {
                         std.sys.Stdio.eprintln("Window ${info.w} x ${info.h}, scale ${info.scale}")
@@ -163,8 +185,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                     }
                 }
             }
+            // Tear down native windows before waiting for any in-flight RPC.
+            runner.close()
             requests.close()
-            events.close()
+            // AppKit animates window removal. Keep processing native events
+            // while the controller finishes an outstanding request.
+            if s.pending && std.os.target() is .MacOs {
+                while !events.is_closed() { ui.WindowHost.wait(20) }
+            }
             std.tasks.Task.join_ok(move task)
         }
     }

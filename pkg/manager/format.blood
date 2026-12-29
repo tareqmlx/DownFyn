@@ -1,0 +1,57 @@
+namespace manager
+
+// A row is compact. Details and the accessibility value keep the complete leaf.
+fn short(text: str, max: u64) -> str {
+    let n = std.text.char_count(text)
+    if n <= max { return text.clone() }
+    let left = max / 2
+    let head = 0u64
+    let tail = 0u64
+    let pos = 0u64
+    for (i, _) in std.text.char_indices(text) {
+        if pos == left { head = i }
+        if pos == n - (max-left-1) { tail = i; break }
+        pos += 1
+    }
+    let prefix = text[0..head].clone()
+    let suffix = text[tail..text.len()].clone()
+    "${prefix}…${suffix}"
+}
+
+fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes} B" }
+    let scale = 1024u64
+    let unit = "KiB"
+    for next in ["MiB", "GiB", "TiB", "PiB", "EiB"] {
+        if bytes / scale < 1024 { break }
+        scale *= 1024
+        unit = next.clone()
+    }
+    let whole = bytes / scale
+    let tenth = (bytes % scale) * 10 / scale
+    if tenth == 0 { "${whole} ${unit}" } else { "${whole}.${tenth} ${unit}" }
+}
+
+fn eta(seconds: u64) -> str {
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds/60}m ${seconds%60}s" }
+    if seconds < 86400 { return "${seconds/3600}h ${(seconds/60)%60}m" }
+    "${seconds/86400}d ${(seconds/3600)%24}h"
+}
+
+fn percent(j: transfer.Record) -> u64 {
+    if j.total == 0 { return if j.state == .Completed { 100 } else { 0 } }
+    if j.bytes >= j.total { return 100 }
+    std.num.min<u64>(99, (100.0 * j.bytes.to_f64() / j.total.to_f64()).to_u64())
+}
+
+fn metrics(j: transfer.Record) -> str {
+    let size = size_text(j.bytes)
+    if j.state == .Completed { return move size }
+    let text = if j.total == 0 { "${size} / unknown" } else { "${percent(j)}%  ·  ${size} / ${size_text(j.total)}" }
+    if j.state == .Running && j.speed != 0 {
+        text.push("  ·  ${size_text(j.speed)}/s")
+        if j.total > j.bytes { text.push("  ·  ${eta(1+(j.total-j.bytes-1)/j.speed)} left") }
+    }
+    move text
+}

@@ -1,0 +1,143 @@
+namespace transfer
+
+const FIELDS: str = "[\"gid\",\"status\",\"completedLength\",\"totalLength\",\"downloadSpeed\",\"errorCode\"]"
+
+struct Status {
+    gid: str
+    snap: domain.Snapshot
+    error: str
+}
+
+fn number(v: std.json.Value, key: str) -> u64 fails { domain.Failure } {
+    let raw = field(v, key)
+    if raw.len() == 0 || raw.len() > 20 { fail domain.Failure.Protocol }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48 || b > 57 { fail domain.Failure.Protocol }
+    }
+    std.num.parse_u64(raw) ?? fail domain.Failure.Protocol
+}
+
+fn decode(v: std.json.Value) -> Status fails { domain.Failure } {
+    let gid = field(v, "gid")
+    if !domain.valid_gid(gid) { fail domain.Failure.Protocol }
+    let status: domain.Observed = match field(v, "status") {
+        "active" => .Active
+        "waiting" => .Waiting
+        "paused" => .Paused
+        "complete" => .Complete
+        "removed" => .Removed
+        "error" => .Error
+        _ => fail domain.Failure.Protocol
+    }
+    let bytes = number(v, "completedLength")?
+    let length = number(v, "totalLength")?
+    let speed = number(v, "downloadSpeed")?
+    if length > 0 && (bytes > length || (status == .Complete && bytes != length)) { fail domain.Failure.Protocol }
+    let total: Option<u64> = if length != 0 || status == .Complete && bytes == 0 { .Some(length) } else { .None }
+    Status { gid, snap: domain.Snapshot { status, bytes, total, speed }, error: field(v, "errorCode") }
+}
+
+fn Rpc.status(mut r: Rpc, gid: str) -> Status needs { Native } fails { domain.Failure } {
+    if !domain.valid_gid(gid) { fail domain.Failure.InvalidInput }
+    let v = r.call("tellStatus", ",\"${gid}\",${FIELDS}")?
+    let s = decode(v)?
+    if s.gid != gid { fail domain.Failure.Protocol }
+    move s
+}
+
+fn Rpc.observe(mut r: Rpc) -> Vec<Status> needs { Native } fails { domain.Failure } {
+    let all = Vec.new<Status>()
+    for method in ["tellActive", "tellWaiting", "tellStopped"] {
+        let offset = 0u64
+        loop {
+            let page = if method == "tellActive" { ",${FIELDS}" } else { ",${offset},64,${FIELDS}" }
+            let list = r.call(method, page)?
+            if !list.is_array() || list.len() > 64 || offset > 10000 { fail domain.Failure.Protocol }
+            for i in 0..list.len() {
+                let row = list.at(i) ?? fail domain.Failure.Protocol
+                let s = decode(row)?
+                let duplicate = for k in 0..all.len() {
+                    if all[k].gid == s.gid { all[k] = s.clone(); break true }
+                } else { false }
+                if !duplicate { all.push(move s) }
+            }
+            if list.len() < 64 || method == "tellActive" { break }
+            offset += list.len()
+        }
+    }
+    move all
+}
+
+fn Rpc.limits(mut r: Rpc, limits: Limits) -> bool needs { Native } {
+    if limits.jobs < 1 || limits.jobs > 10 || limits.speed > 1048576 { return false }
+    let args = ",{\"max-concurrent-downloads\":\"${limits.jobs}\",\"max-overall-download-limit\":\"${limits.speed}K\"}"
+    let result = r.call("changeGlobalOption", args) ?? return false
+    result.as_str() == .Some("OK")
+}
+
+fn Rpc.add(mut r: Rpc, j: Record, src: Source, resume: bool) -> Status needs { Native } fails { domain.Failure } {
+    let check = Draft { url: src.url.clone(), name: j.name.clone(), checksum: j.expected.clone() ?? "",
+        mirror: src.mirror.clone(), bearer: src.bearer.clone(), remember: j.original != "", imported: j.group is .Some(_) }
+    if check.problem() != "" || !domain.valid_gid(j.gid) || j.session != r.session ||
+        j.file(if resume { .Resume } else { .Empty }) == "" { fail domain.Failure.InvalidInput }
+    let uri = std.json.encode(src.url)
+    if src.mirror != "" { uri.push(",${std.json.encode(src.mirror)}") }
+    let dir = std.json.encode(j.dir())
+    let args = ",[${uri}],{\"dir\":${dir},\"out\":\"payload\",\"gid\":\"${j.gid}\",\"pause\":\"true\","
+    args.push("\"allow-overwrite\":\"false\",\"auto-file-renaming\":\"false\",\"always-resume\":\"true\",")
+    if j.expected is .Some(hash) {
+        args.push("\"checksum\":\"sha-256=${hash}\",")
+    }
+    if src.bearer != "" {
+        let header = std.json.encode("Authorization: Bearer ${src.bearer}")
+        args.push("\"header\":[${header}],")
+    }
+    args.push("\"max-download-limit\":\"${j.limit}K\",\"continue\":\"${resume}\"}")
+    // The only retry after a lost add is a read for the original full GID.
+    if (r.call("addUri", args) ?? std.json.Value.Null) is .Str { value: result } {
+        if result != j.gid { fail domain.Failure.Protocol }
+    }
+    let s = r.status(j.gid)?
+    if s.snap.status != .Paused { fail domain.Failure.Protocol }
+    let files = r.call("getFiles", ",\"${j.gid}\"")?
+    if files.len() != 1 { fail domain.Failure.Protocol }
+    let file = files.at(0) ?? fail domain.Failure.Protocol
+    if field(file, "path") != join(j.dir(), "payload") { fail domain.Failure.Protocol }
+    move s
+}
+
+fn Rpc.action(mut r: Rpc, j: Record, cmd: domain.Command) -> Status needs { Native, std.sys.Clock } fails { domain.Failure } {
+    if r.session != j.session || !domain.valid_gid(j.gid) { fail domain.Failure.StaleSession }
+    let before = r.status(j.gid)?
+    if before.snap.status is .Complete | .Removed | .Error { return move before }
+    let method = match cmd {
+        .Pause => "pause"
+        .Resume => "unpause"
+        .Cancel => "remove"
+        .Move(0) if before.snap.status == .Waiting => "changePosition"
+        _ => fail domain.Failure.InvalidState
+    }
+    let args = ",\"${j.gid}\""
+    if cmd is .Move(_) { args.push(",0,\"POS_SET\"") }
+    let ack = r.call(method, args) ?? return r.status(j.gid)?
+    if cmd is .Move(_) {
+        if ack.as_i64() != .Some(0) { fail domain.Failure.Conflict }
+    } else if ack.as_str() != .Some(j.gid.clone()) { fail domain.Failure.Protocol }
+    for _ in 0..30u64 {
+        let observed: Result<Status, domain.Failure> = try { .Ok(r.status(j.gid)?) } catch { e => .Err(e) }
+        if observed is .Err(.InvalidState) && cmd == .Cancel && before.snap.status is .Waiting | .Paused {
+            // Reserved groups have no stopped result. Require a positive removal
+            // acknowledgement AND absence from every page in the same session.
+            if !r.identify() { fail domain.Failure.StaleSession }
+            let all = r.observe()?
+            for row in all { if row.gid == j.gid { fail domain.Failure.Busy } }
+            return Status { gid: j.gid.clone(), snap: domain.Snapshot { status: .Removed, bytes: j.bytes }, error: "" }
+        }
+        let .Ok(s) = move observed else { fail domain.Failure.Offline }
+        if s.snap.status is .Complete | .Removed | .Error || cmd is .Move(_) ||
+            cmd == .Pause && s.snap.status == .Paused || cmd == .Resume && s.snap.status != .Paused { return move s }
+        std.time.sleep(std.time.millis(30))
+    }
+    fail domain.Failure.Timeout
+}
