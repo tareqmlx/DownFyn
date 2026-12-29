@@ -80,6 +80,7 @@ fn draw(_win: Window, s: State, mut v: ui.View<Msg>) {
 // Each request has exactly one response. During a stall the UI still runs
 // independently and never waits for a worker, process, or network operation.
 fn worker(requests: std.sync.Channel<u8>, events: std.sync.Channel<u8>) needs { std.sys.Stdio } {
+    defer events.close()
     loop {
         let request = requests.recv() ?? break
         let event = bridge.exchange(request)
@@ -128,7 +129,7 @@ fn update(mut s: State, move message: Msg, mut cmds: ui.Cmds<Msg>, requests: std
                 }
                 if op != 0 { s.step += 1 }
             }
-            if op == 0 && s.stage == .Running && !s.stalled && s.ticks % 2 == 0 { op = 2 }
+            if op == 0 && s.stage == .Running && s.ticks % 2 == 0 { op = 2 }
         }
         _ => return
     }
@@ -151,7 +152,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         scope {
             let task = fork { worker(requests, events) }
             let runner = ui.app.Runner.open<Window, Msg>()
-            defer runner.close()
             let recorded = false
             while runner.next(mut s, shell, draw, { mut state, move msg, mut cmds =>
                 update(mut state, move msg, mut cmds, requests, events)
@@ -163,8 +163,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                     }
                 }
             }
+            // Tear down native windows before waiting for any in-flight RPC.
+            runner.close()
             requests.close()
-            events.close()
+            // AppKit animates window removal. Keep processing native events
+            // while the controller finishes an outstanding request.
+            if s.pending && std.os.target() is .MacOs {
+                while !events.is_closed() { ui.WindowHost.wait(20) }
+            }
             std.tasks.Task.join_ok(move task)
         }
     }

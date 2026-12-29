@@ -34,6 +34,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
         if !contract.Fixture.restart() || !contract.cancel_at_completion() { return 2 }
         if !contract.Fixture.restart() || !contract.stale_session() { return 3 }
         if !contract.Fixture.restart() || !contract.shutdown_pending() { return 4 }
+        if !contract.Fixture.restart() || !contract.pause_at_completion() { return 5 }
         0
     }
 }

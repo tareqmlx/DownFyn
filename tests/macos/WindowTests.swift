@@ -1,8 +1,10 @@
 import XCTest
+import CoreGraphics
+import AppKit
 
 final class WindowTests: XCTestCase {
     @MainActor
-    func testDownload() throws {
+    private func openProof() -> XCUIApplication {
         continueAfterFailure = false
         // The fixture controller owns the process and its stdin/stdout bridge.
         let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -13,6 +15,45 @@ final class WindowTests: XCTestCase {
         app.activate()
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 8))
+        return app
+    }
+
+    @MainActor
+    func testCloseWhilePending() throws {
+        let app = openProof()
+        let window = app.windows.firstMatch
+        let add = window.buttons["Add download"]
+        XCTAssertTrue(add.waitForExistence(timeout: 4))
+        add.click()
+        // typeKey can wait for the event loop until the worker exits. Inspect
+        // this process's visible window independently during the six-second hold.
+        let clients = NSRunningApplication.runningApplications(withBundleIdentifier: "org.downfyn.proof")
+        guard let pid = clients.first(where: { $0.isActive })?.processIdentifier else {
+            return XCTFail("Downfyn proof is not active")
+        }
+        XCTAssertEqual(Self.hasWindow(pid), true)
+        let closed = expectation(description: "Window hidden before worker reply")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+            XCTAssertEqual(Self.hasWindow(pid), false)
+            closed.fulfill()
+        }
+        window.typeKey(.escape, modifierFlags: [])
+        wait(for: [closed], timeout: 4)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 10))
+    }
+
+    private static func hasWindow(_ pid: pid_t) -> Bool? {
+        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID)
+        return (windows as? [[String: Any]])?.contains {
+            $0[kCGWindowOwnerPID as String] as? pid_t == pid &&
+            $0[kCGWindowLayer as String] as? Int == 0
+        }
+    }
+
+    @MainActor
+    func testDownload() throws {
+        let app = openProof()
+        let window = app.windows.firstMatch
         let add = window.buttons["Add download"]
         XCTAssertTrue(add.waitForExistence(timeout: 4), window.debugDescription)
         add.click()

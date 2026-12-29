@@ -7,6 +7,8 @@ Downfyn's original application, tests and tooling are MIT licensed. See [LICENSE
 - OpenSSL 3.5.10 uses Apache-2.0. Retain its license. Do not assume an exception referring to the legacy OpenSSL license covers this version.
 - Linux includes wgpu-native v29.0.1.1 under its MIT option. Audit transitive native notices before public release.
 
-The proof archives include a licenses directory. Keep each binary with its matching downfyn-helper-source archive and checksum list. To rebuild the helper, unpack that archive in an empty directory, check the hashes in build-inputs.json, install a C/C++ toolchain, Perl, pkg-config, patch, tar and make, then run `bash engine/build.sh`. On Windows use an MSYS2 UCRT64 shell. Copy the resulting aria2-1.37.0/src/aria2c executable from the printed build directory alongside proof.py. Regenerate the proof manifest when replacing a binary.
+The proof archives include a licenses directory. Keep each binary with its matching downfyn-helper-source archive and checksum list. To rebuild the helper, unpack that archive in an empty directory, check the hashes in build-inputs.json, install a C/C++ toolchain, Perl, pkg-config, patch, tar and make, then run `bash engine/build.sh`. On Windows use an MSYS2 UCRT64 shell.
+
+After a successful build, read the directory name from `.local/build/engine-dir`. Copy `.local/build/<directory-name>/aria2-1.37.0/src/aria2c` (`aria2c.exe` on Windows) alongside `proof.py`. Update the helper's SHA-256 entry in `checksums.json` when replacing the binary.
 
 These are development proofs for controlled local fixtures. Run `python3 proof.py window` from the extracted directory with Python 3.13+. The test harness starts both the native window and its isolated transfer engine. Closing the window ends the proof and discards its temporary files.

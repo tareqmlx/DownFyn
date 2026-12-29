@@ -2,6 +2,14 @@ namespace domain
 
 test "a complete nonzero GID preserves leading zeroes" {
     assert valid_gid("00000000000000ab")
+    let j = Job { attempt: Attempt { job: 1, session: "s", gid: "00000000000000AB" } }
+    assert !valid_gid(j.attempt.gid)
+    assert j.issue(.AddPaused) is .Err(.InvalidInput)
+    assert j.attempt.gid == "00000000000000AB" && j.issued == 0
+    j.attempt.gid = "00000000000000ab"
+    let staged = j.attempt.clone()
+    let .Ok(req) = j.issue(.AddPaused) else { assert false; return }
+    assert req.attempt == staged && j.attempt == staged
     assert !valid_gid("0000000000000000")
     assert !valid_gid("00ab")
     assert !valid_gid("fffffffffffffffg")
@@ -11,6 +19,10 @@ test "history forgets all URL components unless consented" {
     let url = "https://private.example.invalid/secret?token=synthetic"
     assert source(url, false) == .Ok(HistorySource { label: "HTTPS download", original: .None })
     assert source(url, true) == .Ok(HistorySource { label: "HTTPS download", original: .Some(url) })
+    let mixed = "hTtPs://example.invalid/Case?X=y"
+    assert source(mixed, true) == .Ok(HistorySource { label: "HTTPS download", original: .Some(mixed) })
+    assert source("HTTP://example.invalid", false) == .Ok(HistorySource { label: "HTTP download", original: .None })
+    assert source("HTTPS://u:p@example.invalid/", false) == .Err(.InvalidInput)
     for raw in ["file:///x", "ftp://a", "https://a:b@x", "http://@x", "https://", "http:///a", "http://a b"] {
         assert source(raw, false) == .Err(.InvalidInput)
     }
@@ -23,6 +35,10 @@ test "terminal state, identity, and publication fences" {
     reply.attempt.job = 2
     assert !j.accept(reply)
     reply.attempt.job = 1
+    reply.attempt.gid = "00000000000000fe"
+    assert !j.accept(reply)
+    assert j.phase == .Running && j.pending == .Some(.Pause) && j.accepted == 0
+    reply.attempt.gid = j.attempt.gid.clone()
     assert j.accept(reply)
     assert j.phase == .Finalizing
     assert !allows(j.phase, .Reveal)
@@ -40,4 +56,138 @@ test "a timeout allows reconciliation, never automatic resubmission" {
     assert j.phase == .Reconnecting
     assert j.issue(.AddPaused) is .Err(.InvalidState)
     assert j.issue(.Observe) is .Ok(_)
+}
+
+priv fn sample_job() -> Job {
+    Job { attempt: Attempt { job: 1, session: "s", gid: "00000000000000ff" } }
+}
+
+test "an unrelated status cannot confirm a mutation" {
+    for command in [Command.AddPaused, Command.Cancel, Command.Move(0)] {
+        let j = sample_job()
+        if command != .AddPaused { j.phase = .Queued }
+        assert j.issue(command) is .Ok(_)
+        let reply = Reply { attempt: j.attempt.clone(), serial: 1, result: .Ok(.Snapshot(Snapshot { status: .Active })) }
+        assert !j.accept(reply)
+        assert j.pending == .Some(command) && j.observed is .None && j.accepted == 0
+        let status: Observed = match command {
+            .AddPaused => .Paused
+            .Cancel => .Removed
+            _ => .Waiting
+        }
+        reply.result = .Ok(.Snapshot(Snapshot { status }))
+        assert j.accept(reply)
+        assert j.pending is .None && j.accepted == 1
+    }
+}
+
+test "only refused mutations of an existing transfer require reconciliation" {
+    for e in [Failure.Busy, Failure.InvalidState] {
+        for cmd in [Command.Pause, Command.Resume, Command.Cancel, Command.Move(0),
+                    Command.AddPaused, Command.Observe] {
+            let j = sample_job()
+            j.phase = match cmd {
+                .AddPaused => .Draft
+                .Move(_) => .Queued
+                .Resume => .Paused
+                _ => .Running
+            }
+            assert j.issue(cmd) is .Ok(_)
+            assert j.accept(Reply { attempt: j.attempt.clone(), serial: 1, result: .Err(e) })
+            assert j.failure == .Some(e)
+            if cmd is .AddPaused | .Observe {
+                assert j.phase == .Failed
+            } else {
+                assert j.phase == .Reconnecting
+                assert j.issue(.Observe) is .Ok(_)
+                assert j.accept(Reply { attempt: j.attempt.clone(), serial: 2,
+                    result: .Ok(.Snapshot(Snapshot { status: .Complete })) })
+                assert j.phase == .Finalizing && j.failure is .None
+            }
+        }
+    }
+}
+
+test "an invalid attempt cannot issue even its first command" {
+    let j = sample_job()
+    j.attempt.job = 0
+    assert j.issue(.AddPaused) is .Err(.InvalidInput)
+    j.attempt.job = 1
+    j.attempt.session = ""
+    assert j.issue(.AddPaused) is .Err(.InvalidInput)
+    j.attempt.session = "s"
+    j.attempt.gid = "bad"
+    assert j.issue(.AddPaused) is .Err(.InvalidInput)
+    assert j.issued == 0 && j.pending is .None && j.phase == .Draft
+}
+
+test "an impossible snapshot cannot confirm an add or shutdown" {
+    let j = sample_job()
+    assert j.issue(.AddPaused) is .Ok(_)
+    let s = Snapshot { status: .Paused, bytes: 1, total: .Some(0) }
+    assert !j.accept(Reply { attempt: j.attempt.clone(), serial: 1, result: .Ok(.Snapshot(s)) })
+    assert j.observed is .None && j.phase == .Submitting && j.accepted == 0
+    assert j.issue(.Shutdown) is .Ok(_)
+    let active = Snapshot { status: .Active }
+    assert !j.accept(Reply { attempt: j.attempt.clone(), serial: 2, result: .Ok(.Snapshot(active)) })
+    assert j.phase == .Stopping && j.pending == .Some(.Shutdown)
+    assert j.accept(Reply { attempt: j.attempt.clone(), serial: 2, result: .Ok(.Stopped) })
+    assert j.phase == .Stopped
+}
+
+test "recoverable and terminal failures preserve the original reason" {
+    for e in [Failure.Offline, Failure.StaleSession, Failure.Timeout, Failure.Conflict,
+              Failure.Disk, Failure.Missing, Failure.Protocol, Failure.Unauthorized, Failure.Incompatible] {
+        let j = sample_job()
+        assert j.issue(.AddPaused) is .Ok(_)
+        assert j.accept(Reply { attempt: j.attempt.clone(), serial: 1, result: .Err(e) })
+        assert j.failure == .Some(e) && j.pending is .None && j.accepted == 1
+        match e {
+            .Offline | .StaleSession | .Timeout => { assert j.phase == .Reconnecting }
+            .Conflict => { assert j.phase == .Conflict }
+            _ => { assert j.phase == .Failed }
+        }
+    }
+}
+
+test "a failed shutdown stays fenced for the lifecycle owner" {
+    let j = sample_job()
+    assert j.issue(.Shutdown) is .Ok(_)
+    assert j.accept(Reply { attempt: j.attempt.clone(), serial: 1, result: .Err(.Offline) })
+    assert j.phase == .Stopping && j.pending is .None && j.failure == .Some(.Offline)
+    assert j.issue(.Shutdown) is .Err(.Closed)
+    assert j.issue(.AddPaused) is .Err(.Closed)
+}
+
+priv fn check_actions(phase: Phase, expected: Vec<Action>) {
+    for action in [Action.Add, Action.Pause, Action.Resume, Action.Cancel, Action.Reorder,
+                   Action.Retry, Action.SupplySource, Action.ChooseName, Action.Reveal, Action.Quit] {
+        let permitted = false
+        for item in expected {
+            if item == action { permitted = true }
+        }
+        assert allows(phase, action) == permitted
+    }
+}
+
+test "the action table covers every phase and only queued jobs can move" {
+    check_actions(.Draft, [.Add, .Quit])
+    check_actions(.Submitting, [.Quit])
+    check_actions(.Queued, [.Reorder, .Pause, .Cancel, .Quit])
+    check_actions(.Running, [.Pause, .Cancel, .Quit])
+    check_actions(.Paused, [.Resume, .Cancel, .Quit])
+    check_actions(.Reconnecting, [.Quit])
+    check_actions(.Finalizing, [.Quit])
+    check_actions(.Completed, [.Reveal, .Quit])
+    check_actions(.Failed, [.Retry, .Quit])
+    check_actions(.Cancelled, [.Quit])
+    check_actions(.NeedsSource, [.SupplySource, .Cancel, .Quit])
+    check_actions(.Conflict, [.ChooseName, .Quit])
+    check_actions(.Stopping, [])
+    check_actions(.Stopped, [])
+    let j = sample_job()
+    assert j.issue(.Move(2)) is .Err(.InvalidState)
+    j.phase = .Queued
+    assert j.issue(.Move(2)) is .Ok(_)
+    assert j.pending == .Some(.Move(2))
 }

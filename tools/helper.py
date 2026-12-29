@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HOST = "127.0.0.1"
 FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -71,7 +72,6 @@ class Child:
         self.profile = profile
         self.ca = ca
         self.serial = 0
-        self.expected_exit = 0
         self.process = None
         self.environment = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
         self.environment.update(HOME=str(profile), TMPDIR=str(profile), TEMP=str(profile),
@@ -87,7 +87,6 @@ class Child:
         if b"OpenSSL/3.5.0j" not in version and b"OpenSSL/3.5.10" not in version:
             raise RuntimeError("unexpected TLS backend")
         for _ in range(3):
-            self.expected_exit = 0
             self.port = 49152 + secrets.randbelow(16384)
             self.token = "token:" + secrets.token_hex(32)
             self.bound = threading.Event()
@@ -185,19 +184,38 @@ console-log-level=notice
         finally:
             conn.close()
 
-    def stop(self, graceful=True):
+    def stop(self, graceful=True, *, interrupt_fixture=False):
         child = self.process
         if child is None:
             return
         clean = False
         try:
             if graceful and child.poll() is None:
-                # aria2 returns 7 for a deliberately interrupted active transfer,
-                # or the last transfer error for negative fixture tests.
-                if self.call("getGlobalStat")["numActive"] != "0":
-                    self.expected_exit = 7
+                # aria2 retains the most recent error across successful retries.
+                # Only accept a transfer error reported by this owned process.
+                stats = self.call("getGlobalStat")
+                expected = {0}
+                if interrupt_fixture and stats["numActive"] != "0":
+                    # A controlled test holds the response open to exercise exit 7.
+                    expected.add(7)
+                elif stats["numActive"] != "0":
+                    # A failure can race a close. Freeze active work before
+                    # reading the stopped results that determine the exit code.
+                    if self.call("pauseAll") != "OK":
+                        raise RuntimeError("helper did not acknowledge pause")
+                    deadline = time.monotonic() + 5
+                    while (stats := self.call("getGlobalStat"))["numActive"] != "0":
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("helper still active at shutdown")
+                        time.sleep(0.05)
+                if stats["numStopped"] != "0":
+                    results = self.call("tellStopped", 0, 1000, ["status", "errorCode"])
+                    for result in reversed(results):
+                        if result["status"] == "error":
+                            expected.add(int(result["errorCode"]))
+                            break
                 acknowledged = self.call("shutdown") == "OK"
-                clean = child.wait(timeout=7) in (0, self.expected_exit) and acknowledged
+                clean = child.wait(timeout=7) in expected and acknowledged
         finally:
             if child.poll() is None:
                 child.kill()

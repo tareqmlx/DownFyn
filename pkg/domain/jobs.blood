@@ -39,7 +39,7 @@ pub fn valid_gid(gid: str) -> bool {
     if gid.len() != 16 || gid == "0000000000000000" { return false }
     for i in 0..16u64 {
         let b = gid.byte(i)
-        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102 || b >= 65 && b <= 70) { return false }
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
     }
     true
 }
@@ -92,6 +92,12 @@ pub fn Job.accept(mut job: Job, reply: Reply) -> bool {
         .Ok(.Snapshot(s)) => {
             if stopping { return false }
             if s.total is .Some(total) { if s.bytes > total { return false } }
+            match job.pending {
+                .Some(.AddPaused) if s.status != .Paused => return false
+                .Some(.Cancel) if !(s.status is .Removed | .Complete) => return false
+                .Some(.Move(_)) if s.status != .Waiting => return false
+                _ => {}
+            }
             job.observed = .Some(s)
             job.phase = match s.status {
                 .Active => .Running
@@ -109,8 +115,10 @@ pub fn Job.accept(mut job: Job, reply: Reply) -> bool {
         }
         .Err(e) => {
             job.failure = .Some(e)
+            let refused = e is .InvalidState | .Busy &&
+                job.pending is .Some(.Pause) | .Some(.Resume) | .Some(.Cancel) | .Some(.Move(_))
             job.phase = if stopping { .Stopping }
-                else if e is .Timeout | .Offline | .StaleSession { .Reconnecting }
+                else if refused || e is .Timeout | .Offline | .StaleSession { .Reconnecting }
                 else if e == .Conflict { .Conflict }
                 else { .Failed }
         }

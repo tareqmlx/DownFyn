@@ -55,15 +55,23 @@ pub fn lost_add() -> bool needs { ports.Engine } {
         net.deliver(mut j, 4) == 1 && j.phase == .Paused && net.deliver(mut j, 5) == 0
 }
 
-pub fn cancel_at_completion() -> bool needs { ports.Engine, Fixture } {
+priv fn completion_race(command: domain.Command) -> bool needs { ports.Engine, Fixture } {
     let j = job("first")
     let net = Link {}
     if !net.send(mut j, .AddPaused, .After(0)) || net.deliver(mut j, 0) != 1 { return false }
     if !net.send(mut j, .Resume, .Twice(1)) || net.deliver(mut j, 1) != 1 || j.phase != .Running { return false }
     if !Fixture.finish() { return false }
-    if !net.send(mut j, .Cancel, .After(3)) || net.deliver(mut j, 2) != 0 { return false }
-    // The UI cancellation was queued while the earlier active snapshot was visible.
-    net.deliver(mut j, 3) == 1 && j.phase == .Finalizing && !net.send(mut j, .Cancel, .After(9))
+    if !net.send(mut j, command, .After(3)) || net.deliver(mut j, 2) != 0 { return false }
+    // The action was queued while the earlier active snapshot was visible.
+    net.deliver(mut j, 3) == 1 && j.phase == .Finalizing && !net.send(mut j, command, .After(9))
+}
+
+pub fn cancel_at_completion() -> bool needs { ports.Engine, Fixture } {
+    completion_race(.Cancel)
+}
+
+pub fn pause_at_completion() -> bool needs { ports.Engine, Fixture } {
+    completion_race(.Pause)
 }
 
 pub fn stale_session() -> bool needs { ports.Engine, Fixture } {

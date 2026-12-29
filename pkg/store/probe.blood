@@ -5,6 +5,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
         provide { sql.sqlite.Open("probe.db", readers: 0) } {
             sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
             if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 { return 2 }
+            if sql.sqlite.Sqlite.pragma_str("journal_mode")? != "wal" { return 2 }
             sql.exec_script("CREATE TABLE IF NOT EXISTS proof (id INTEGER PRIMARY KEY)")?
             let count = sql.scalar<i64>("SELECT count(*) FROM proof", [])?
             if count == 0 {
@@ -15,8 +16,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
                     let _ = tx.exec(sql.frag("INSERT INTO proof VALUES (2)"))?
                     std.sys.Stdio.write_out(std.bytes.of_str("in-transaction\n").view_of())?
                     let input = std.bytes.Bytes.new()
-                    let _ = std.sys.Stdio.read_in_max(mut input, 1)?
+                    if std.sys.Stdio.read_in_max(mut input, 1)? != 1 { fail sql.Error.Usage }
                 })?
+                // Keep the database open until the controller simulates a crash.
+                std.sys.Stdio.write_out(std.bytes.of_str("committed-second\n").view_of())?
+                let hold = std.bytes.Bytes.new()
+                let _ = std.sys.Stdio.read_in_max(mut hold, 1)?
+            } else if count == 2 && sql.scalar<i64>("SELECT count(*) FROM proof WHERE id IN (1, 2)", [])? == 2 {
+                std.sys.Stdio.write_out(std.bytes.of_str("recovered\n").view_of())?
             } else { return 3 }
         }
         0

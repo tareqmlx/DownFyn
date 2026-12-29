@@ -1,4 +1,6 @@
 Downfyn · 2026-12-28 · native feasibility run
+Source baseline 61cbda2b351911b4aab8de2b49b99af800c1cb58 (modified working tree)
+Source file hashes in macos-source.sha256
 ProductName:		macOS
 ProductVersion:		27.3.1
 BuildVersion:		26C91
@@ -18,22 +20,22 @@ actionlint v1.7.9
 
 blood --version
 blood 0.0.25 (store vintage #e480e909)
-blood build ui.checklist.main --release -o .local/build/checklist
+blood build
 ok: built ui.checklist.main -> .local/build/checklist
 blood check
 ok: check
 blood lint
 ok: 0 lint findings
 blood test
-ok listed=0 picked=9 executed=6 passed=9 failed=0 skipped=0 refused=0 cached=3
-blood --frozen test --release (cold cache)
-ok listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0
-blood build store.main --release -o .local/build/store
+ok listed=0 picked=21 executed=10 passed=21 failed=0 skipped=0 refused=0 cached=11
+blood build
 ok: built store.main -> .local/build/store
-blood build probe.main --release -o .local/build/probe
+blood build
 ok: built probe.main -> .local/build/probe
-blood build downfyn.main --release -o .local/build/Downfyn
+blood build
 ok: built downfyn.main -> .local/build/Downfyn
+blood --frozen test --release
+ok listed=0 picked=21 executed=21 passed=21 failed=0 skipped=0 refused=0
 
 Target:         aarch64-apple-darwin27.3.0
 CXXFLAGS:       -O2 -std=c++14
@@ -57,7 +59,7 @@ OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
 991650befae985176a4e7f46271dfb6c3272b507e9152781c19fb23c0cb780b9  package.lock
 0b6b04da1407c6f7dc9e2cefe82961127b949a98628b4842c3bcb6431ba824b8  engine/redirect.patch
 
-55fca22f6183c138964a8ec9c7969a00f400b3e2bbf367ecf70fa4b4fcfaaf73  Downfyn.app/Contents/MacOS/Downfyn
+17107d7029fb9d46336da48f1b1027171e48705b5c761570b2e2fcd274b388c0  Downfyn.app/Contents/MacOS/Downfyn
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
@@ -79,7 +81,7 @@ Downfyn.app/Contents/MacOS/Downfyn:
 	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 
-1c80c04ef15ed3570aebb52622cda6b705f968b86275d9d4dd639597157afe4c  aria2c
+b33d8b21586907c032b9106b8d0f80700872f8b82a837fc071e698b2d883f4f4  aria2c
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
@@ -90,7 +92,7 @@ aria2c:
 	/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 2200.32.0)
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 
-1055f409d80bf065ca054c807e965dd89c6c898ba505abefcd03867e1ec5920d  store
+9eb2b9797a87ba1c84db1dee44846b897072e06d504c530ceb1d58f5c4dfea83  store
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
@@ -99,7 +101,7 @@ aria2c:
 store:
 	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
 
-97c2ff89d59a17b19f9c1b3d5683d921450b29ca0c56eb3a66a7941703308dec  probe
+7e03df370716141e952af8931db39a8c3730084db8beb4cddf4a4a2e2e43822e  probe
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1
@@ -130,7 +132,7 @@ checklist:
 	/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation (compatibility version 300.0.0, current version 5027.2.9)
 	/usr/lib/libobjc.A.dylib (compatibility version 1.0.0, current version 228.0.0)
 
-bd55b5d95247eab9e40b14061449df25f282dbf15ffc0cac3402f0b35bab4889  openssl
+ccfd850b40f4b6d1f269b207b572d2de5adea3c50c34a234833f148be214811f  openssl
       cmd LC_BUILD_VERSION
   cmdsize 32
  platform 1

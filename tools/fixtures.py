@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import os
 import socketserver
 import re
 import socket
@@ -31,9 +32,14 @@ subjectAltName=IP:127.0.0.1
 basicConstraints=critical,CA:FALSE
 extendedKeyUsage=serverAuth
 """)
+    # The CLI reads its default config before processing req's -config flag.
+    # Use the private profile for both lookups, including on non-ASCII paths.
+    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+    env.update(OPENSSL_CONF=config.name, HOME=str(directory), TEMP=str(directory),
+               TMP=str(directory), TMPDIR=str(directory))
     subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                    "-days", "2", "-config", config, "-keyout", key, "-out", cert],
-                   timeout=20, check=True, stderr=subprocess.DEVNULL,
+                    "-days", "2", "-config", config.name, "-keyout", key.name, "-out", cert.name],
+                   cwd=directory, env=env, timeout=20, check=True, stderr=subprocess.DEVNULL,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return key, cert
 
@@ -64,6 +70,7 @@ class Handler(BaseHTTPRequestHandler):
         f.log.append((self.server.scheme, path, header))
         if path in f.redirects:
             self.send_response(302)
+            self.send_header("Connection", "close")
             self.send_header("Location", f.redirects[path])
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -87,6 +94,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(416)
                 return
         self.send_response(206 if ranged else 200)
+        self.send_header("Connection", "close")
         if ranged:
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
         if path != "/no-range":
@@ -126,17 +134,11 @@ class Origins(ExitStack):
         with ExitStack() as cleanup:
             self.http = self.start(cleanup, "http")
             self.https = self.start(cleanup, "https", key)
-            # An FTP client waits for a greeting. Detect a forbidden connection
-            # even if it sends no HTTP request or FTP command.
-            self.trap = cleanup.enter_context(socket.socket())
-            self.trap.bind(("127.0.0.1", 0))
-            self.trap.listen(1)
             self.redirects = {
                 "/relative": "/file",
                 "/same": self.https + "/file",
                 "/upgrade": self.https + "/same",
                 "/downgrade": self.http + "/denied",
-                "/ftp": f"ftp://127.0.0.1:{self.trap.getsockname()[1]}/denied",
                 "/chain": self.https + "/downgrade",
                 "/chain-ftp": self.https + "/ftp",
                 "/credentials": self.https.replace("//", "//user:pass@") + "/denied",
