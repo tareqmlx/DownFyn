@@ -6,15 +6,19 @@ extern service Menu {
 }
 
 @derive(Copy, Eq) enum Window { Main }
-@derive(Copy, Eq) enum Page { Queue, Add, Review, Settings, Resume, Delete, Quit }
-@derive(Copy, Eq) enum Filter { All, Active, Paused, Finished }
+@derive(Copy, Eq) enum Page { Queue, Add, Review, Settings, Resume, Delete, Discard, Quit }
+@derive(Copy, Eq) enum Filter { All, Active, Paused, Finished, Attention }
 enum Msg {
-    Tick, Show(Page), Exit, Close, Back, PageBy(bool), Select(u64), FilterBy(Filter),
+    Tick, Show(Page), Exit, Close, Back, Reset, Discard, ConfirmDiscard, Scroll(bool), PageBy(bool), Partials(bool), Select(u64), FilterBy(Filter),
     Link(u64, str), Filename(u64, str), Remember(u64, bool), Append, Drop(u64),
     Options(u64), Mirror(u64, str), Checksum(u64, str), Token(u64), Import, Paste, Pick, Folder(str), Search(str), Replacement(str), Rename(str),
     Copy(str), Reveal(str), Delete(str), Resume, Submit(bool), Send(transfer.Op),
     Jobs(str), Speed(str), ItemSpeed(str), Save, ApplySpeed, Motion(bool)
 }
+
+@derive(Copy, Eq) enum Pending { Other, Pause, Resume, Rename, FileLimit, Add, Cancel, Restart, Delete, Save, Clear, Reconnect }
+
+struct DraftError { index: u64, field: transfer.InputField, reason: str }
 
 struct Model {
     data: transfer.Update = transfer.Update {}
@@ -34,6 +38,37 @@ struct Model {
     message: str = ""
     pending: bool = false
     submitting: bool = false
+    initialized: bool = false
+    folder_edited: bool = false
+    jobs_edited: bool = false
+    speed_edited: bool = false
+    motion_edited: bool = false
+    item_edited: bool = false
+    operation: Pending = .Other
+    resume_gid: str = ""
+    validation_text: str = ""
+    deferred: Option<DraftError> = .None
+    refused_control: ui.Id = ui.Id.none()
+    waiting_for_engine: bool = false
+    pending_control: ui.Id = ui.Id.none()
+    pending_attempt: str = ""
+    reveal_row: u64 = 0
+    invalid: ui.Id = ui.Id.none()
+    focus_attempts: u64 = 0
+    focus_from: ui.Id = ui.Id.none()
+    focus_waiting: bool = false
+    pending_page: Option<Page> = .None
+    pending_job: u64 = 0
+    result: str = ""
+    focus: ui.Id = ui.Id.none()
+    previous: Page = .Queue
+    partial_first: u64 = 0
+    outside_filter: bool = false
+    next_name: u64 = 1
+    placeholder: str = ""
+    error: bool = false
+    progress_gid: str = ""
+    milestone: u64 = 0
     paste: bool = false
     options: Option<u64> = .None
     token: Option<u64> = .None
@@ -66,7 +101,8 @@ fn Model.matches(m: Model) -> Vec<u64> {
         if needle != "" && !std.text.lower(row.name).contains(needle) { continue }
         let keep = match m.filter {
             .All => true
-            .Active => row.state is .Running | .Queued | .Submitting
+            .Active => row.state is .Running | .Queued | .Submitting | .Finalizing
+            .Attention => attention(row.state)
             .Paused => row.state is .Paused | .NeedsSource | .Interrupted
             .Finished => row.finished()
         }
@@ -80,32 +116,149 @@ fn Model.current(m: Model) -> Option<transfer.Record> {
     .None
 }
 
+fn attention(state: transfer.State) -> bool {
+    state is .Conflict | .Failed | .NeedsSource | .Interrupted
+}
+
+fn Model.confirming(m: Model) -> bool { m.page is .Delete | .Quit | .Resume | .Discard }
+
+fn Model.feedback(mut m: Model, text: str, error: bool) {
+    m.dismiss_refusal()
+    m.waiting_for_engine = false
+    m.message = text.clone()
+    m.error = error
+    m.announce = text.clone()
+}
+
+fn Model.dismiss_refusal(mut m: Model) {
+    if m.refused_control.is_none() { return }
+    m.refused_control = ui.Id.none()
+    m.waiting_for_engine = false
+    m.reveal_row = 0
+    m.message = ""
+    m.error = false
+}
+
+fn Model.show_refusal(mut m: Model, control: ui.Id) {
+    if control.is_none() || m.unavailable() || !m.invalid.is_none() || m.message == "" { return }
+    if m.page == .Review && m.waiting_for_engine && m.batch_first + 2 >= m.drafts.len() {
+        // The busy label briefly replaces both submit buttons. Restore only
+        // the activated button, and yield if focus has moved elsewhere.
+        m.refused_control = control
+        m.focus_from = control
+        m.focus = control
+        return
+    }
+    if m.page != .Queue || control == ui.key("root").child("clear") || m.current().is_none() { return }
+    m.refused_control = control
+    m.reveal_row = m.selected
+}
+
+fn Model.pristine(m: Model) -> bool {
+    if m.drafts.len() != 1 || m.placeholder == "" { return false }
+    let d = m.drafts[0]
+    d.url == "" && d.name == m.placeholder && d.checksum == "" && d.mirror == "" &&
+        d.bearer == "" && !d.remember && !d.imported
+}
+
+fn Model.has_drafts(m: Model) -> bool { m.drafts.len() != 0 && !m.pristine() }
+
+fn Model.next_filename(mut m: Model) -> str {
+    if m.next_name < m.data.next { m.next_name = m.data.next }
+    loop {
+        let name = "download-${m.next_name}.bin"
+        m.next_name += 1
+        if for d in m.drafts { if std.text.lower(d.name) == name { break true } } else { false } { continue }
+        if for j in m.data.rows { if j.folder == m.folder && std.text.lower(j.name) == name { break true } } else { false } { continue }
+        return move name
+    }
+}
+
 fn Model.draft(mut m: Model, url: str) {
-    let index = m.data.rows.len() + m.drafts.len() + 1
-    m.drafts.push(transfer.Draft { url: url.clone(), name: "download-${index}.bin" })
+    let name = m.next_filename()
+    if m.drafts.len() == 0 && url == "" { m.placeholder = name.clone() }
+    m.drafts.push(transfer.Draft { url: url.clone(), name, suggested: !m.initialized })
+}
+
+fn Model.clear_drafts(mut m: Model) {
+    m.deferred = .None
+    m.drafts.clear()
+    m.placeholder = ""
+    m.options = .None
+    m.batch_first = 0
+    m.token = .None
+    m.importing = false
+    m.paste = false
+}
+
+fn Model.validation(mut m: Model, id: ui.Id, message: str) {
+    m.feedback(message, true)
+    m.invalid = id
+    m.validation_text = message.clone()
+    m.focus = id
+}
+
+fn Model.dismiss_error(mut m: Model) {
+    if !m.invalid.is_none() {
+        m.invalid = ui.Id.none()
+        if m.message == m.validation_text { m.message = ""; m.error = false }
+        if m.announce == m.validation_text { m.announce = "" }
+        m.validation_text = ""
+    }
+}
+
+fn Model.unavailable(m: Model) -> bool { m.data.status is "Unavailable" | "Incompatible engine" }
+fn Model.confirming_request(m: Model) -> bool {
+    if !m.pending || m.pending_page != .Some(m.page) { return false }
+    if m.page == .Delete { return m.operation == .Delete && m.deleting == m.pending_attempt }
+    m.page == .Resume && (m.operation is .Resume | .Restart) && m.resume_gid == m.pending_attempt
+}
+fn Model.can_restart(m: Model, id: u64) -> bool {
+    for missing in m.data.missing_sources { if id == missing { return false } }
+    true
+}
+fn resumable(j: transfer.Record) -> bool { j.state == .Paused || j.state == .Interrupted && j.resumable }
+fn replaceable(j: transfer.Record) -> bool { j.state is .Failed | .Interrupted | .NeedsSource || j.unverified() }
+
+fn Model.change_link(mut m: Model, i: u64, move url: str) {
+    if m.drafts[i].url == url { return }
+    m.drafts[i].bearer = ""
+    m.drafts[i].remember = false
+    m.drafts[i].url = move url
 }
 
 fn Model.import_links(mut m: Model, text: str) {
-    if text.len() > 524288 { m.message = "Paste up to 64 links."; return }
-    let lines = std.text.split(text, "\n")
-    if lines.len() > 65 { m.message = "Paste up to 64 links."; return }
+    if text.len() > 524288 { m.feedback("Paste is larger than 512 KiB. Split it into smaller batches.", true); return }
     let rows = Vec.new<str>()
-    for line in lines {
+    let at = 0u64
+    loop {
+        let line = std.text.next_field(text, "\n", mut at) ?? break
         let trimmed = std.text.trim(line)
-        if trimmed != "" { rows.push(move trimmed) }
+        if trimmed == "" { continue }
+        if rows.len() == 64 { m.feedback("A batch can have up to 64 links.", true); return }
+        rows.push(move trimmed)
     }
-    if rows.len() == 0 { return }
-    let replace = m.drafts.len() == 1 && m.drafts[0].url == ""
-    if rows.len() + m.drafts.len() > (if replace { 65u64 } else { 64u64 }) {
-        m.message = "Paste up to 64 links."
+    if rows.len() == 0 { m.feedback("The clipboard has no links.", true); return }
+    let fill = m.drafts.len() == 1 && m.drafts[0].url == ""
+    if fill && rows.len() > 1 && !m.pristine() {
+        m.feedback("Fill the prepared link first, then paste the remaining links.", true)
         return
     }
-    if replace { m.drafts.clear() }
-    for line in rows { m.draft(line) }
+    if rows.len() + m.drafts.len() > (if fill { 65u64 } else { 64u64 }) {
+        m.feedback("A batch can have up to 64 links.", true)
+        return
+    }
+    let first = if fill { 0u64 } else { m.drafts.len() }
+    if fill { m.change_link(0, rows[0].clone()) }
+    for i in (if fill { 1u64 } else { 0u64 })..rows.len() { m.draft(rows[i]) }
+    m.batch_first = first / 2 * 2
+    let count = if rows.len() == 1 { "one link" } else { "${rows.len()} links" }
+    m.feedback("Pasted ${count}. Review each filename before starting.", false)
 }
 
 fn Model.problem(m: Model, i: u64) -> str {
     let d = m.drafts[i].clone()
+    if d.url.contains(" http://") || d.url.contains(" https://") { return "Use Paste links for several links." }
     let issue = d.problem()
     if issue != "" { return move issue }
     for k in 0..i {
@@ -116,64 +269,272 @@ fn Model.problem(m: Model, i: u64) -> str {
 }
 
 fn Model.send(mut m: Model, move op: transfer.Op, requests: std.sync.Channel<transfer.Request>) {
-    if m.pending || (m.data.status != "Ready" && !(op is .Reconnect)) {
-        m.message = "Wait for the engine and try again."
-        return
-    }
+    // A direct command needs a visible reply even if it cannot be queued.
+    m.dismiss_refusal()
+    if !(op is .Reconnect) { m.dismiss_error() }
     let gid = match m.current() { .Some(row) => row.gid.clone(), .None => "" }
     let add = op is .Add(_, _, _)
+    let result = match op {
+        .Pause => "Download paused"
+        .Resume => "Download resumed"
+        .Limits(_) => "Settings saved"
+        .Speed(_) => "File limit updated"
+        .Delete(_) => "Partial data deleted"
+        .Clear => "Finished history cleared. Saved files are unchanged."
+        .Add(_, _, paused) => if paused { "Downloads added paused" } else { "Downloads added" }
+        .Top => "Moved to the top"
+        .StartOver(_) => "Started a fresh download"
+        _ => "Changes applied"
+    }
+    let operation: Pending = match op {
+        .Pause => .Pause
+        .Resume => .Resume
+        .Rename(_) => .Rename
+        .Speed(_) => .FileLimit
+        .Add(_, _, _) => .Add
+        .Cancel => .Cancel
+        .StartOver(_) => .Restart
+        .Delete(_) => .Delete
+        .Clear => .Clear
+        .Reconnect => .Reconnect
+        .Limits(_) => .Save
+        _ => .Other
+    }
+    let root = ui.key("root")
+    let actions = detail_id(m.selected).child("actions")
+    let control = match op {
+        .Add(_, _, paused) => root.child("submit").child(if paused { "paused" } else { "start" })
+        .Clear => root.child("clear")
+        .Limits(_) => root.child("limits").child("save")
+        .StartOver(_) => if m.page == .Resume { root.child("fresh") } else { actions.child("retry") }
+        .Delete(_) | .Resume => root.child("confirm")
+        .Cancel => actions.child("cancel")
+        .Pause => actions.child("pause")
+        .Top => actions.child("top")
+        .Speed(_) => detail_id(m.selected).child("rate").child("apply")
+        .Rename(_) => actions.child("save")
+        _ => ui.Id.none()
+    }
+    if m.pending || (m.data.status != "Ready" && !(op is .Reconnect)) {
+        if m.unavailable() { m.feedback(m.data.notice, true) }
+        else {
+            m.feedback("Wait for the engine and try again.", true)
+            m.waiting_for_engine = true
+        }
+        m.show_refusal(control)
+        return
+    }
+    let attempt = match op { .Delete(target) => target.clone(), _ => gid.clone() }
     let req = transfer.Request { id: m.selected, gid, op: move op }
     if requests.try_send(move req) is .Ok(_) {
         m.pending = true
+        m.operation = operation
+        m.pending_control = control
+        m.pending_attempt = move attempt
+        if operation == .FileLimit { m.item_edited = false }
+        if operation == .Reconnect && !m.invalid.is_none() && !m.confirming() {
+            m.focus = m.invalid
+            m.focus_from = root.child("bar").child("retry")
+        }
         m.submitting = add
-        m.message = "Working…"
-    } else { m.message = "Queue busy. Your input is here. Try again." }
+        m.pending_page = .Some(m.page)
+        m.pending_job = m.selected
+        m.result = move result
+        m.waiting_for_engine = false
+        m.error = false
+        m.message = if add { "Adding downloads…" } else { "Working…" }
+    } else {
+        m.feedback("Queue busy. Your input is here. Try again.", true)
+        m.show_refusal(control)
+    }
 }
 
-fn receive(mut m: Model, move data: transfer.Update) {
-    if data.notice != m.data.notice && !m.pending {
-        m.message = data.notice.clone()
-        m.announce = data.notice.clone()
-    }
-    if m.data.status == "Starting" && data.status == "Ready" {
-        if data.folder != "" { m.folder = data.folder.clone() }
-        m.reduced = data.limits.reduced ?? true
-        m.jobs = "${data.limits.jobs}"
-        m.speed = "${data.limits.speed}"
-    }
-    if data.acknowledged || data.status == "Offline" {
-        m.pending = false
-        m.message = data.notice.clone()
-        if data.accepted {
-            if m.submitting && data.rows.len() != 0 {
-                m.selected = data.rows[data.rows.len()-1].id
-                m.drafts.clear()
-                m.options = .None
-                m.batch_first = 0
-                m.filter = .All
-                m.query = ""
-                m.first = ((data.rows.len()-1) / 5) * 5
-            }
-            m.input = ""
-            m.rename = ""
-            if m.page != .Quit { m.page = .Queue }
+fn detail_id(id: u64) -> ui.Id { ui.key("root").child("details").index(id) }
+
+fn Model.review_error(mut m: Model, i: u64, issue: str) {
+    m.page = .Add
+    m.batch_first = i / 2 * 2
+    let field: transfer.InputField = if issue.contains("filename") { .Name } else { .Link }
+    let root = ui.key("root").index(i)
+    let text = "Link ${i+1} · ${issue}"
+    if issue.contains("SHA-256") {
+        m.options = .Some(i)
+        m.validation(root.child("checksum"), text)
+    } else if issue.contains("mirror") {
+        m.rejected(i, .Mirror, text)
+    } else if issue == "Duplicate link" {
+        for k in 0..i {
+            if m.drafts[i].overlaps(m.drafts[k]) { m.rejected(i, m.drafts[i].overlap_field(m.drafts[k]), text); return }
         }
-        m.submitting = false
+    } else { m.rejected(i, field, text) }
+}
+
+fn Model.rejected(mut m: Model, i: u64, field: transfer.InputField, text: str) {
+    m.batch_first = i / 2 * 2
+    m.page = .Add
+    let root = ui.key("root").index(i)
+    let id = match field {
+        .Name => root.child("output").child("name")
+        .Folder => ui.key("root").child("destination").child("folder")
+        .Link => root.child("source").child("url")
+        .Mirror => { m.options = .Some(i); root.child("mirror") }
     }
-    m.data = move data
+    m.validation(id, text)
+}
+
+fn Model.check_resume(mut m: Model) {
+    if m.page != .Resume || m.confirming_request() { return }
+    if m.current() is .Some(j) && j.gid == m.resume_gid && resumable(j) { return }
+    m.page = .Queue
+    m.focus = ui.Id.none()
+    if !m.unavailable() { m.feedback("This download can no longer resume. Check its current status.", true) }
+}
+
+fn Model.reconcile(mut m: Model) {
     let shown = m.matches()
     if m.first >= shown.len() { m.first = 0 }
+    if m.partial_first >= m.data.partials.len() {
+        m.partial_first = if m.data.partials.len() == 0 { 0 } else { (m.data.partials.len()-1) / 5 * 5 }
+    }
+    m.outside_filter = false
     for k in 0..shown.len() {
         if m.data.rows[shown[k]].id == m.selected {
             m.first = k / 5 * 5
             return
         }
     }
-    if m.page == .Resume { m.page = .Queue }
+    // A status update must never redirect an action to a different download.
+    if m.current() is .Some(_) { m.outside_filter = true; return }
+
     m.select(if shown.len() == 0 { 0 } else { m.data.rows[shown[m.first]].id })
 }
 
+fn receive(mut m: Model, move data: transfer.Update) {
+    let terminal = data.status is "Unavailable" | "Incompatible engine"
+    let replied = data.acknowledged || data.status == "Offline" || terminal
+    let same = m.pending_page == .Some(m.page) && m.pending_job == m.selected
+    let refused = same && m.pending_page == .Some(.Queue) && m.pending &&
+        data.acknowledged && !data.accepted && data.status != "Offline"
+    let added = m.submitting && data.accepted
+    let first = !m.initialized && data.status == "Ready"
+    let previous = m.current()
+    let op = m.operation
+    if first {
+        m.initialized = true
+        if !m.folder_edited && data.folder != "" { m.folder = data.folder.clone() }
+        if !m.motion_edited { m.reduced = data.limits.reduced ?? true }
+        if !m.jobs_edited { m.jobs = "${data.limits.jobs}" }
+        if !m.speed_edited { m.speed = "${data.limits.speed}" }
+    }
+    if replied {
+        m.pending = false
+        let success = data.accepted || data.notice == "Reconnected"
+        let notice = if data.accepted && data.notice == "Changes applied" && m.result != "" { m.result.clone() } else { data.notice.clone() }
+        m.feedback(notice, !success)
+        m.waiting_for_engine = data.checking
+        if added { m.clear_drafts() }
+        if data.accepted {
+            if same && m.page != .Quit { m.page = .Queue }
+            if m.page == .Quit && m.pending_page == .Some(m.previous) { m.previous = .Queue }
+            if op == .Rename && previous is .Some(j) && j.gid == m.pending_attempt { m.rename = "" }
+        } else if m.submitting && data.rejected_link is .Some(i) && i < m.drafts.len() {
+            if same { m.rejected(i, data.rejected_field, data.notice) }
+            else { m.deferred = .Some(DraftError { index: i, field: data.rejected_field, reason: data.notice.clone() }) }
+        } else if m.submitting && data.checking && m.pending_page == .Some(.Review) && m.page == .Review {
+            m.show_refusal(m.pending_control)
+        }
+        m.submitting = false
+        m.pending_page = .None
+        m.operation = .Other
+    } else if data.notice != m.data.notice && !m.pending && data.notice != "" {
+        m.feedback(data.notice, data.status != "Ready")
+    } else if m.waiting_for_engine && !m.pending && data.status == "Ready" {
+        // Recovery can repeat the old notice without acknowledging a command.
+        if m.announce == m.message { m.announce = "" }
+        m.dismiss_refusal()
+        m.waiting_for_engine = false
+        m.message = ""
+        m.error = false
+    }
+    m.data = move data
+    if terminal {
+        let editor: Page = if m.has_drafts() { .Add } else { .Queue }
+        if m.page is .Review | .Add { m.page = editor }
+        if m.previous is .Review | .Add { m.previous = editor }
+        if editor == .Queue { m.clear_drafts() }
+    }
+    if first {
+        for i in 0..m.drafts.len() {
+            if !m.drafts[i].suggested { continue }
+            m.drafts[i].suggested = false
+            if m.data.next <= 1 && !(for row in m.data.rows {
+                if row.folder == m.folder && std.text.lower(row.name) == m.drafts[i].name { break true }
+            } else { false }) { continue }
+            let name = m.next_filename()
+            if m.drafts[i].name == m.placeholder { m.placeholder = name.clone() }
+            m.drafts[i].name = move name
+        }
+    }
+    if added && same && m.data.rows.len() != 0 {
+        m.filter = .All
+        m.query = ""
+        m.select(m.data.rows[m.data.rows.len()-1].id)
+    }
+    m.reconcile()
+    m.check_resume()
+    if m.current() is .Some(j) {
+        if previous is .Some(old) && old.id == j.id {
+            if old.gid != j.gid {
+                m.dismiss_refusal()
+                m.input = ""
+                m.rename = ""
+                m.item_edited = false
+                m.item_speed = "${j.limit}"
+            } else if op == .FileLimit && replied && !m.item_edited && m.pending_job == j.id {
+                m.item_speed = "${j.limit}"
+            }
+        }
+        let detail = detail_id(j.id)
+        if (!j.live() && m.invalid == detail.child("rate").child("value")) ||
+            (!replaceable(j) && m.invalid == detail.child("replacement")) ||
+            ((j.state != .Conflict || j.proof == "") && m.invalid == detail.child("rename")) { m.dismiss_error() }
+        if !replaceable(j) { m.input = "" }
+        if j.state != .Conflict || j.proof == "" { m.rename = "" }
+        if refused && j.gid == m.pending_attempt { m.show_refusal(m.pending_control) }
+    }
+    if same && m.data.accepted && m.page == .Queue { m.focus_after(op) }
+}
+
+fn row_id(id: u64) -> ui.Id { ui.key("root").child("jobs").index(id).child("select") }
+
+fn Model.focus_after(mut m: Model, op: Pending) {
+    let search = ui.key("root").child("filters").child("search")
+    let target = ui.Id.none()
+    if op is .Save | .Delete | .Clear { target = search }
+    if op is .Add | .Restart | .Cancel | .Rename | .Pause | .Resume {
+        target = search
+        if m.current() is .Some(j) && !m.outside_filter {
+            let actions = detail_id(j.id).child("actions")
+            target = row_id(j.id)
+            if op == .Pause && j.state == .Paused { target = actions.child("resume") }
+            if op == .Resume && j.state is .Running | .Queued { target = actions.child("pause") }
+        }
+    }
+    if !target.is_none() {
+        m.focus = target
+        m.focus_from = m.pending_control
+    }
+}
+
 fn Model.select(mut m: Model, id: u64) {
+    m.outside_filter = false
+    if m.selected == id { return }
+    if m.page == .Queue {
+        m.dismiss_refusal()
+        m.dismiss_error()
+        m.focus = ui.Id.none()
+    }
+    m.item_edited = false
     m.selected = id
     m.input = ""
     m.rename = ""
@@ -187,82 +548,200 @@ fn Model.choose_first(mut m: Model) {
 }
 
 fn Model.import_document(mut m: Model, text: str) {
-    let rows = transfer.metalink(text) ?? {
-        m.message = "Check Metalink 4 format, local links, safe names and SHA-256 values."
+    if !m.pristine() {
+        m.feedback("Import into an empty form to keep your edits.", true)
         return
     }
-    if m.drafts.len() != 1 || m.drafts[0].url != "" {
-        m.message = "Import into an empty form to keep the files together."
+    if std.text.trim(text) == "" { m.feedback("The clipboard has no Metalink text.", true); return }
+    if text.len() > 65536 { m.feedback("Metalink documents must be 64 KiB or smaller.", true); return }
+    let full = false
+    let rows = transfer.metalink_checked(text, mut full) ?? {
+        m.feedback(if full { "Metalink lists more than 64 files." }
+            else { "Check Metalink 4 format, local links, safe names and SHA-256 values." }, true)
         return
     }
     m.drafts = move rows
+    m.placeholder = ""
     m.batch_first = 0
     m.options = .None
-    m.message = "Check the names and hashes against a trusted source before starting."
+    m.feedback("Check the names and hashes against a trusted source before starting.", false)
+}
+
+fn Model.show(mut m: Model, p: Page) {
+    if m.confirming() { return }
+    m.dismiss_refusal()
+    if p == .Add && !m.has_drafts() && m.unavailable() { m.feedback(m.data.notice, true); return }
+    if p == .Add && m.page == .Add && !m.invalid.is_none() && m.deferred is .Some(_) { return }
+    m.dismiss_error()
+    if p == .Add && m.submitting { m.feedback("Adding downloads. Wait for the result before editing.", false); return }
+    if p == .Add && m.drafts.len() == 0 { m.draft("") }
+    let root = ui.key("root")
+    if p == .Review {
+        if m.unavailable() { return }
+        if m.drafts.len() == 0 || !domain.safe_folder(m.folder) {
+            m.validation(root.child("destination").child("folder"), "Choose a destination.")
+            return
+        }
+        for i in 0..m.drafts.len() {
+            let issue = m.problem(i)
+            if issue != "" { m.review_error(i, issue); return }
+        }
+        if !m.initialized && m.data.status != "Ready" {
+            m.feedback("Wait for your saved folder and queue before reviewing.", true)
+            return
+        }
+        m.batch_first = 0
+    }
+    if m.page != p { m.pending_page = .None }
+    m.page = p
+    m.focus = match p {
+        .Add => root.index(m.batch_first).child("source").child("url")
+        .Queue => root.child("filters").child("search")
+        .Settings => root.child("limits").child("jobs")
+        .Review => root.child("submit").child("back")
+        _ => ui.Id.none()
+    }
+    if !m.pending { m.message = ""; m.error = false; m.waiting_for_engine = false }
+    if p == .Add && m.deferred.clone() is .Some(problem) {
+        m.deferred = .None
+        if problem.index < m.drafts.len() { m.rejected(problem.index, problem.field, problem.reason) }
+    }
+}
+
+fn Model.reset_filter(mut m: Model) {
+    if m.filter == .All && m.query == "" { return }
+    m.query = ""
+    m.filter = .All
+    m.first = 0
+    m.reconcile()
+    m.feedback("Search and filters cleared.", false)
+}
+
+fn Model.page_by(mut m: Model, next: bool) {
+    if m.page is .Add | .Review {
+        if next && m.batch_first + 2 < m.drafts.len() { m.batch_first += 2 }
+        else if !next && m.batch_first >= 2 { m.batch_first -= 2 }
+        else { return }
+        m.options = .None
+        m.scroll = -100.0
+        m.feedback("Showing links from ${m.batch_first+1} of ${m.drafts.len()}.", false)
+        return
+    }
+    if m.page != .Queue { return }
+    if next && m.first + 5 < m.matches().len() { m.first += 5 }
+    else if !next && m.first >= 5 { m.first -= 5 }
+    else { return }
+    m.choose_first()
+    m.announce_row()
+}
+
+fn Model.announce_row(mut m: Model) {
+    if m.current() is .Some(j) { m.announce = "${j.name} · ${status(j.state)}" }
+}
+
+fn Model.maybe_announce(mut m: Model) {
+    if m.page != .Queue || m.announce != "" || m.data.status != "Ready" { return }
+    let .Some(j) = m.current() else { return }
+    if j.state != .Running || j.total == 0 { return }
+    if m.progress_gid != j.gid { m.progress_gid = j.gid.clone(); m.milestone = 0 }
+    let step = percent(j) / 25
+    if step > m.milestone && step < 4 {
+        m.milestone = step
+        m.announce = "${j.name} · ${step*25} percent downloaded"
+    }
 }
 
 fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>) {
+    if msg is .Link(_, _) | .Filename(_, _) | .Remember(_, _) | .Append | .Drop(_) |
+        .Options(_) | .Mirror(_, _) | .Checksum(_, _) | .Token(_) | .Import | .Paste | .Pick | .Folder(_) | .Submit(_) {
+        if m.submitting { return }
+        m.deferred = .None
+    }
+    let root = ui.key("root")
+    if !(msg is .Tick) {
+        if !(msg is .Scroll(_)) { m.dismiss_refusal() }
+        m.reveal_row = 0
+        m.focus = ui.Id.none()
+        m.focus_attempts = 0
+        m.focus_from = ui.Id.none()
+        m.focus_waiting = false
+    }
+    if msg is .Folder(_) | .Pick | .Link(_, _) | .Filename(_, _) | .Checksum(_, _) | .Mirror(_, _) | .Options(_) |
+        .Drop(_) | .Append | .Token(_) | .Paste | .Import | .Replacement(_) | .Rename(_) | .ItemSpeed(_) | .Jobs(_) |
+        .Speed(_) | .Back | .PageBy(_) { m.dismiss_error() }
     match move msg {
         .Tick => {
             while events.try_recv() is .Ok(e) { receive(mut m, move e) }
             m.progress_ticks += 1
             if m.progress_ticks >= 40 {
                 m.progress_ticks = 0
-                if m.page == .Queue && m.announce == "" && m.data.status == "Ready" &&
-                    m.current() is .Some(j) && j.state == .Running && j.total != 0 {
-                    let percent = (j.bytes.to_f32() / j.total.to_f32() * 100.0).to_u64()
-                    m.announce = "Download ${percent} percent complete"
-                }
+                m.maybe_announce()
             }
         }
         .Exit => cmds.quit()
         .Close => {
-            let busy = m.pending
+            if m.page == .Quit { return }
+            let busy = m.pending || m.has_drafts() || m.input != "" || m.rename != ""
             for j in m.data.rows { if j.live() { busy = true } }
-            if busy { m.page = .Quit } else { cmds.quit() }
+            if !busy { cmds.quit(); return }
+            m.previous = m.page
+            m.page = .Quit
+            m.focus = root.child("stay")
+        }
+        .Discard if m.page == .Add && !m.submitting => {
+            m.page = .Discard
+            m.focus = root.child("keep")
+        }
+        .ConfirmDiscard if m.page == .Discard => {
+            m.clear_drafts()
+            if m.unavailable() { m.page = .Queue }
+            else { m.page = .Add; m.show(.Add) }
+            m.feedback("Draft links discarded.", false)
         }
         .Back => {
-            if m.page == .Review { m.page = .Add }
-            else if m.page != .Queue { m.page = .Queue }
-            else { m.query = ""; m.filter = .All; m.first = 0 }
-        }
-        .Show(p) => {
-            if p == .Add && m.drafts.len() == 0 { m.draft("") }
-            if p == .Review {
-                if m.drafts.len() == 0 || !domain.safe_folder(m.folder) { m.message = "Choose a destination."; return }
-                for i in 0..m.drafts.len() {
-                    let issue = m.problem(i)
-                    if issue != "" { m.batch_first = i / 2 * 2; m.message = "Link ${i+1} · ${issue}"; return }
-                }
+            if m.confirming_request() { return }
+            if m.page == .Discard { m.page = .Add; m.show(.Add); return }
+            if m.page == .Quit {
+                m.page = if m.previous == .Review && m.drafts.len() == 0 { .Queue } else { m.previous }
+                m.check_resume()
+            } else if m.page == .Review { m.show(.Add) }
+            else if m.page == .Queue { m.reset_filter() }
+            else {
+                m.deleting = ""
+                m.page = .Queue
+                m.pending_page = .None
+                m.focus = root.child("filters").child("search")
             }
-            if p == .Review { m.batch_first = 0 }
-            m.page = p
-            m.message = ""
         }
-        .Select(id) => m.select(id)
-        .FilterBy(f) => { m.filter = f; m.first = 0; m.choose_first() }
-        .Search(s) => { m.query = move s; m.first = 0; m.choose_first() }
-        .PageBy(next) => {
-            if m.page is .Add | .Review && m.drafts.len() > 2 {
-                if next && m.batch_first + 2 < m.drafts.len() { m.batch_first += 2 }
-                if !next && m.batch_first >= 2 { m.batch_first -= 2 }
-                m.options = .None
-                return
-            }
-            let count = m.matches().len()
-            if m.page != .Queue || count <= 5 {
-                m.scroll = if next { 1.0 } else { -1.0 }
-                return
-            }
-            if next && m.first + 5 < count { m.first += 5 }
-            if !next && m.first >= 5 { m.first -= 5 }
-            m.choose_first()
+        .Show(p) => m.show(p)
+        .Reset => m.reset_filter()
+        .Select(id) => {
+            let changed = m.selected != id
+            m.select(id)
+            m.reveal_row = id
+            if changed { m.announce_row() }
         }
-        .Folder(s) => m.folder = move s
-        .Link(i, s) if i < m.drafts.len() => {
-            if m.drafts[i].url != s { m.drafts[i].bearer = "" }
-            m.drafts[i].url = move s
+        .FilterBy(f) => {
+            m.filter = f
+            m.first = 0
+            m.reconcile()
+            if m.outside_filter { m.choose_first() }
+            m.announce = "${filter_name(f)} · ${m.matches().len()} downloads"
         }
+        .Search(s) => {
+            m.query = move s
+            m.first = 0
+            m.reconcile()
+            if m.outside_filter { m.choose_first() }
+        }
+        .PageBy(next) => m.page_by(next)
+        .Partials(next) => {
+            if next && m.partial_first + 5 < m.data.partials.len() { m.partial_first += 5 }
+            if !next && m.partial_first >= 5 { m.partial_first -= 5 }
+        }
+        .Scroll(next) => m.scroll = if next { 1.0 } else { -1.0 }
+        .Folder(s) => { m.folder = move s; m.folder_edited = true }
+        .Link(i, s) if i < m.drafts.len() => m.change_link(i, move s)
         .Options(i) => m.options = if m.options == .Some(i) { .None } else { .Some(i) }
         .Checksum(i, s) if i < m.drafts.len() => m.drafts[i].checksum = move s
         .Mirror(i, s) if i < m.drafts.len() => m.drafts[i].mirror = move s
@@ -271,14 +750,16 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
             if m.drafts[i].bearer != "" { m.drafts[i].bearer = "" }
             else { m.token = .Some(i) }
         }
-        .Filename(i, s) if i < m.drafts.len() => m.drafts[i].name = move s
-        .Remember(i, b) if i < m.drafts.len() => m.drafts[i].remember = b
+        .Filename(i, s) if i < m.drafts.len() => { m.drafts[i].name = move s; m.drafts[i].suggested = false }
+        .Remember(i, b) if i < m.drafts.len() && domain.fixture(m.drafts[i].url) && m.drafts[i].bearer == "" => m.drafts[i].remember = b
         .Drop(i) if m.drafts.len() > 1 => {
             let _ = m.drafts.try_remove(i)
             m.options = .None
             if m.batch_first >= m.drafts.len() { m.batch_first -= 2 }
         }
-        .Append if m.drafts.len() < 64 => {
+        .Append => {
+            if m.drafts.len() >= 64 { m.feedback("A batch can have up to 64 links.", true); return }
+            m.focus = root.index(m.drafts.len()).child("source").child("url")
             m.batch_first = m.drafts.len() / 2 * 2
             m.draft("")
         }
@@ -286,30 +767,58 @@ fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.syn
         .Pick => m.pick = true
         .Copy(path) => m.copy = move path
         .Reveal(path) => m.reveal = move path
-        .Delete(gid) => { m.deleting = move gid; m.page = .Delete }
-        .Resume => m.page = .Resume
-        .Replacement(s) => m.input = move s
-        .Rename(s) => m.rename = move s
-        .Jobs(s) => m.jobs = move s
-        .Speed(s) => m.speed = move s
-        .ItemSpeed(s) => m.item_speed = move s
-        .Motion(v) => m.reduced = v
+        .Delete(gid) => { m.deleting = move gid; m.page = .Delete; m.focus = root.child("keep") }
+        .Resume => {
+            if m.current() is .Some(j) && resumable(j) {
+                m.resume_gid = j.gid.clone()
+                m.page = .Resume
+                m.focus = root.child("stay")
+            }
+        }
+        .Replacement(s) => { m.input = move s; m.pending_page = .None }
+        .Rename(s) => { m.rename = move s; m.pending_page = .None }
+        .Jobs(s) => { m.jobs = move s; m.jobs_edited = true; m.pending_page = .None }
+        .Speed(s) => { m.speed = move s; m.speed_edited = true; m.pending_page = .None }
+        .ItemSpeed(s) => { m.item_speed = move s; m.item_edited = true }
+        .Motion(v) => { m.reduced = v; m.motion_edited = true; m.pending_page = .None }
         .Save => {
             let jobs = std.num.parse_u64(m.jobs) ?? 0
             let speed = std.num.parse_u64(m.speed) ?? 1048577
-            if jobs < 1 || jobs > 10 || speed > 1048576 { m.message = "Check job and speed limits."; return }
+            if jobs < 1 || jobs > 10 {
+                m.validation(root.child("limits").child("jobs"), "Choose between 1 and 10 simultaneous downloads.")
+                return
+            }
+            if speed > 1048576 {
+                m.validation(root.child("limits").child("speed"), "Use 0 to 1,048,576 KiB/s. Zero means unlimited.")
+                return
+            }
             let limits = transfer.Limits { jobs, speed, reduced: .Some(m.reduced) }
             m.send(.Limits(limits), requests)
         }
         .ApplySpeed => {
             let speed = std.num.parse_u64(m.item_speed) ?? 1048577
+            if speed > 1048576 {
+                m.validation(detail_id(m.selected).child("rate").child("value"), "File limit must be 0 to 1,048,576 KiB/s. Zero means unlimited.")
+                return
+            }
             m.send(.Speed(speed), requests)
         }
         .Submit(paused) => {
             let op = transfer.Op.Add(m.drafts.clone(), m.folder.clone(), paused)
             m.send(move op, requests)
         }
-        .Send(op) => m.send(move op, requests)
+        .Send(op) => {
+            if op is .Rename(name) && !domain.safe_name(name) {
+                m.validation(detail_id(m.selected).child("rename"), "Enter a valid filename without path separators or reserved characters.")
+                return
+            }
+            if op is .StartOver(raw) && ((raw != "" && !domain.fixture(raw)) || (raw == "" && !m.can_restart(m.selected))) {
+                m.page = .Queue
+                m.validation(detail_id(m.selected).child("replacement"), "Enter a valid local replacement link before starting over.")
+                return
+            }
+            m.send(move op, requests)
+        }
         _ => {}
     }
 }
@@ -323,25 +832,27 @@ fn desktop(mut m: Model, window: ui.Window) needs { ui.WindowHost, ui.desktop.Ho
             if len > 0 {
                 out.truncate(len.to_u64())
                 m.folder = out.to_str() ?? ""
-            } else { m.message = "No folder selected. Enter a local folder path." }
+                m.folder_edited = true
+            } else { m.feedback("No folder selected. Enter a local folder path.", true) }
         }
         if m.reveal != "" {
-            if transfer.Portal.reveal(std.bytes.of_str(m.reveal).view_of()) == 0 { m.message = "File manager unavailable. Use Copy path." }
+            if transfer.Portal.reveal(std.bytes.of_str(m.reveal).view_of()) == 0 { m.feedback("File manager unavailable. Use Copy path.", true) }
             m.reveal = ""
         }
     }
     if m.pick {
         m.pick = false
         let opts = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, directory: .Some(m.folder.clone()), prompt: .Some("Choose folder") }
-        let picked = ui.desktop.open_files(opts) ?? { m.message = "Picker unavailable. Enter a local folder path."; return }
-        if picked is .Some(paths) && paths.len() == 1 { m.folder = paths[0].clone() }
+        let picked = ui.desktop.open_files(opts) ?? { m.feedback("Picker unavailable. Enter a local folder path.", true); return }
+        if picked is .Some(paths) && paths.len() == 1 { m.folder = paths[0].clone(); m.folder_edited = true }
     }
     if m.reveal != "" {
-        ui.desktop.reveal_file(m.reveal) ?? { m.message = "File manager unavailable. Use Copy path." }
+        ui.desktop.reveal_file(m.reveal) ?? { m.feedback("File manager unavailable. Use Copy path.", true) }
         m.reveal = ""
     }
     if m.copy != "" {
-        m.message = if window.clipboard_write(m.copy) { "Path copied" } else { "Clipboard unavailable" }
+        let ok = window.clipboard_write(m.copy)
+        m.feedback(if ok { "Path copied" } else { "Clipboard unavailable" }, !ok)
         m.copy = ""
     }
     if m.token is .Some(i) {
@@ -349,22 +860,98 @@ fn desktop(mut m: Model, window: ui.Window) needs { ui.WindowHost, ui.desktop.Ho
         let text = window.clipboard_read() ?? ""
         if i < m.drafts.len() && domain.bearer(text) {
             m.drafts[i].bearer = move text
-            m.message = "Token attached for this attempt only. Clear your clipboard."
-        } else { m.message = "Copy a test bearer token without spaces or line breaks." }
+            m.feedback("Token attached for this attempt only. Clear your clipboard.", false)
+        } else { m.feedback("Copy a test bearer token without spaces or line breaks.", true) }
     }
     if m.importing {
         m.importing = false
-        if window.clipboard_read() is .Some(text) { m.import_document(text) }
+        m.import_document(window.clipboard_read() ?? "")
     }
     if m.paste {
         m.paste = false
-        if window.clipboard_read() is .Some(text) { m.import_links(text) }
+        m.import_links(window.clipboard_read() ?? "")
     }
     if m.announce != "" {
         let _ = window.a11y_announce(m.announce, true)
         m.announce = ""
     }
 }
+
+// Runner.next may return after routing input but before presenting the new
+// layout. Retry briefly and stop if the user moved to a different control.
+fn reveal_control(mut m: Model, mut scene: ui.Scene<Msg>) {
+    let size = scene.vp()
+    let dy = m.scroll * size.h * 0.8
+    m.scroll = 0.0
+    // An explicit row activation should expose the actions without moving
+    // focus or scrolling the selected row out of view.
+    if m.reveal_row != 0 {
+        let id = m.reveal_row
+        m.reveal_row = 0
+        if id == m.selected && m.page == .Queue && !m.refused_control.is_none() {
+            // A delayed reply must not scroll away from a new focus target.
+            let current = scene.focused()
+            if !current.is_none() && current != m.refused_control { return }
+            if scene.rect_of(detail_id(id).child("refusal")) is .Some(reason) &&
+                scene.rect_of(m.refused_control) is .Some(button) {
+                let top = std.num.min<f32>(reason.y, button.y)
+                let bottom = std.num.max<f32>(reason.y+reason.h, button.y+button.h)
+                if top < 0.0 { dy = top - 12.0 }
+                else if bottom > size.h { dy = bottom - size.h + 12.0 }
+            } else if m.focus_attempts < 3 {
+                m.focus_attempts += 1
+                m.reveal_row = id
+                return
+            }
+        } else if id == m.selected && m.page == .Queue && scene.rect_of(row_id(id)) is .Some(row) {
+            if scene.rect_of(detail_id(id).child("actions")) is .Some(actions) {
+                let offset = actions.y + actions.h + 12.0 - size.h
+                if offset > 0.0 && row.y > 8.0 { dy = std.num.min<f32>(offset, row.y-8.0) }
+            } else if m.focus_attempts < 3 {
+                m.focus_attempts += 1
+                m.reveal_row = id
+                return
+            }
+        }
+    }
+    let id = m.focus
+    if !id.is_none() {
+        let current = scene.focused()
+        let moved = !current.is_none() && current != id && current != m.focus_from
+        if ((m.focus_waiting || !m.focus_from.is_none()) && moved) || m.focus_attempts >= 5 {
+            m.focus = ui.Id.none()
+        } else {
+            m.focus_attempts += 1
+            m.focus_from = current
+            m.focus_waiting = true
+            let .Some(rect) = scene.rect_of(id) else { return }
+            let bottom = rect.y + rect.h + (if m.invalid == id { 52.0 } else { 0.0 })
+            if m.page == .Review && id == m.refused_control {
+                let .Some(reason) = scene.rect_of(ui.key("root").child("submit-refusal")) else { return }
+                bottom = reason.y + reason.h
+            }
+            if rect.y < 0.0 { dy = rect.y - 24.0 }
+            else if bottom > size.h { dy = bottom - size.h + 12.0 }
+            else {
+                scene.input_with(mut m, .Focus { id }, draw_main,
+                    { mut _state, move _msg, move cmds => move cmds })
+                m.focus = ui.Id.none()
+            }
+        }
+    }
+    if m.focus.is_none() {
+        m.focus_attempts = 0
+        m.focus_from = ui.Id.none()
+        m.focus_waiting = false
+    }
+    // Root padding keeps nested lists from intercepting the wheel event.
+    if dy != 0.0 {
+        scene.input_with(mut m, .Wheel { x: 2.0, y: size.h/2.0, dy }, draw_main,
+            { mut _state, move _msg, move cmds => move cmds })
+    }
+}
+
+fn draw_main(m: Model, mut v: ui.View<Msg>) { draw(.Main, m, mut v) }
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let home = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
@@ -384,22 +971,16 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.St
                 if std.os.target() is .MacOs {
                     let action = Menu.action()
                     if action != 0 {
-                        if action == 1 && m.drafts.len() == 0 { m.draft("") }
-                        m.page = match action { 1 => .Add, 2 => .Queue, _ => .Settings }
+                        m.show(match action { 1 => .Add, 2 => .Queue, _ => .Settings })
                         runner.invalidate(.Main)
                     }
                 }
-                if (m.scroll != 0.0 || m.pick || m.paste || m.importing || m.token is .Some(_) || m.copy != "" || m.reveal != "" || m.announce != "") &&
+                if (m.reveal_row != 0 || !m.focus.is_none() || m.scroll != 0.0 || m.pick || m.paste || m.importing || m.token is .Some(_) || m.copy != "" || m.reveal != "" || m.announce != "") &&
                     runner.find_slot(.Main) is .Some(i) {
                     let leased = runner.take_slot(i)
                     if move leased is .Some(slot) {
-                        if m.scroll != 0.0 {
-                            let size = slot.session.scene.vp()
-                            let dy = m.scroll * size.h * 0.8
-                            m.scroll = 0.0
-                            slot.session.scene.input_with(mut m, .Wheel { x: size.w/2.0, y: size.h/2.0, dy },
-                                { state, mut view => draw(.Main, state, mut view) },
-                                { mut _state, move _msg, move cmds => move cmds })
+                        if m.reveal_row != 0 || m.scroll != 0.0 || !m.focus.is_none() {
+                            reveal_control(mut m, mut slot.session.scene)
                         }
                         desktop(mut m, slot.sh)
                         runner.restore_slot(i, move slot)

@@ -111,3 +111,119 @@ test "metalink imports bound data and reject unsafe children before showing a ba
         assert metalink(bad) is .None
     }
 }
+
+test "mixed-case HTTPS is still secure for review, tokens and mirror checks" {
+    for url in ["HTTPS://127.0.0.1/a", "hTtPs://127.0.0.1:9443/Path?Q=Case"] {
+        let d = Draft { name: "fixture.bin", url: url.clone(), mirror: "http://127.0.0.1/b",
+            checksum: "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938" }
+        assert domain.https(url) && domain.fixture(url) && d.problem() != ""
+        d.mirror = "HTTPS://127.0.0.1/b"
+        assert d.problem() == ""
+        d.mirror = ""
+        d.bearer = "synthetic"
+        assert d.problem() == "" && d.url == url
+    }
+}
+
+test "cancel clears replay eligibility without removing partial data" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Native } {
+        sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO queue VALUES(1,'')")?
+        let j = Record { id: 7, gid: "0000000000000007", name: "paused.bin", state: .Interrupted,
+            label: "HTTPS", folder: "invalid", resumable: true, proof: "checkpoint", note: "Choose Resume" }
+        let q = Queue { book: Book { jobs: [j.clone()] } }
+        let rpc = Rpc { port: 0, token: "" }
+        assert q.handle(mut rpc, Request { id: 7, gid: j.gid.clone(), op: .Cancel })?
+        let result = q.book.jobs[0]
+        assert result.state == .Cancelled && !result.resumable && result.note == "Cancelled"
+        assert result.partial() && result.proof == "checkpoint"
+    }
+}
+
+test "missing staged files cannot trap a job in Save as" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Native } {
+        sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO queue VALUES(1,'')")?
+        let j = Record { id: 1, gid: "0000000000000001", name: "gone.bin", state: .Finalizing,
+            label: "HTTPS", folder: "invalid", proof: "old" }
+        let q = Queue { book: Book { jobs: [j.clone()] } }
+        q.book.publish(0, mut j)?
+        assert j.unverified() && !j.partial()
+        q.book.jobs[0].proof = "previous inspection"
+        let rpc = Rpc { port: 0, token: "" }
+        assert !q.handle(mut rpc, Request { id: 1, gid: j.gid.clone(), op: .Rename("other.bin") })?
+        assert q.book.jobs[0].unverified() && q.book.jobs[0].name == "gone.bin"
+        assert q.handle(mut rpc, Request { id: 1, gid: j.gid.clone(), op: .Cancel })?
+    }
+}
+
+test "the Metalink scanner reports a file limit separately from a malformed document" {
+    let text = "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\">"
+    let hash = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+    for i in 0..65u64 {
+        text.push("<file name=\"${i}.bin\"><hash type=\"sha-256\">${hash}</hash><url>https://127.0.0.1/${i}</url></file>")
+    }
+    text.push("</metalink>")
+    let full = false
+    assert metalink_checked(text, mut full) is .None && full
+    assert metalink_checked("<bad/>", mut full) is .None && !full
+}
+
+test "deleting saved bytes also clears progress and replay instructions" {
+    let j = Record { id: 1, gid: "0000000000000001", name: "part.bin", label: "HTTP", folder: "fixture",
+        state: .Interrupted, proof: "old", note: "Choose Resume", bytes: 1234, speed: 3, total: 2000, resumable: true }
+    j.clear_partial()
+    assert !j.partial() && !j.resumable && j.bytes == 0 && j.speed == 0
+    assert !j.note.contains("Resume") && j.note.contains("Start over")
+}
+
+test "duplicate locations and filenames identify the right edit before staging" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Native } {
+        let j = Record { id: 1, gid: "0000000000000001", name: "stored.bin", label: "HTTPS", folder: "fixture",
+            state: .Paused, original: "https://127.0.0.1/one" }
+        let q = Queue { book: Book { jobs: [j.clone()], next: 2 } }
+        let d = Draft { url: j.original.clone(), name: "free.bin" }
+        assert !q.prepare([d.clone()], j.folder, true)?
+        assert q.rejected_field == .Link && !q.notice.contains("127.0.0.1")
+        d.url = "https://127.0.0.1/two"
+        d.mirror = j.original.clone()
+        d.checksum = "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938"
+        assert !q.prepare([d.clone()], j.folder, true)?
+        assert q.rejected_field == .Mirror
+        d.mirror = ""
+        d.name = j.name.clone()
+        assert !q.prepare([d], j.folder, true)?
+        assert q.rejected_field == .Name && q.book.jobs.len() == 1 && q.book.next == 2
+    }
+}
+
+test "offline speed changes leave the previous file limit in memory and storage" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Native } {
+        sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO queue VALUES(1,'')")?
+        let j = Record { id: 1, gid: "0000000000000001", name: "job.bin", folder: "fixture", label: "HTTPS",
+            state: .Running, limit: 4 }
+        let q = Queue { book: Book { jobs: [j.clone()], next: 2 } }
+        q.book.save()?
+        let r = Rpc { port: 0, token: "" }
+        let offline = try {
+            let _ = q.handle(mut r, Request { id: 1, gid: j.gid.clone(), op: .Speed(87) })?
+            false
+        } catch { err => err == .Offline }
+        assert offline && q.book.jobs[0].limit == 4
+        let saved = std.json.decode<Book>(sql.scalar<str>("SELECT payload FROM queue WHERE id=1", [])?)?
+        assert saved.jobs[0].limit == 4
+    }
+}
+
+test "a skipped command never inherits an admission or an earlier batch rejection" {
+    let q = Queue { book: Book {}, notice: "Changes applied", admitted: true }
+    for after_error in [false, true] {
+        if after_error {
+            q.rejected_link = .Some(0)
+            q.rejected_field = .Link
+            q.notice = "Duplicate link or mirror."
+        }
+        let reply = q.skipped_reply()
+        assert reply.acknowledged && !reply.accepted && reply.checking && reply.status == "Reconnecting"
+        assert reply.notice == "Request skipped during reconnection. Try again when ready."
+        assert !q.admitted && q.rejected_link.is_none() && reply.rejected_link.is_none() && reply.rejected_field == .Name
+    }
+}

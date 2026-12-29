@@ -40,6 +40,10 @@ struct Queue {
     book: Book = Book {}
     sources: Vec<Source> = []
     notice: str = ""
+    rejected_link: Option<u64> = .None
+    rejected_field: InputField = .Name
+    reconnecting: bool = false
+    admitted: bool = false
 }
 pub struct Draft {
     url: str
@@ -49,6 +53,7 @@ pub struct Draft {
     checksum: str = ""
     bearer: str = ""
     imported: bool = false
+    suggested: bool = false
 }
 
 // Shared between the editor and worker. Credentials never go to a mirror or
@@ -59,10 +64,10 @@ pub fn Draft.problem(d: Draft) -> str {
     if d.checksum != "" && !domain.sha256_hex(d.checksum) { return "Enter 64 SHA-256 hex digits." }
     if (d.mirror != "" || d.imported) && d.checksum == "" { return "A trusted SHA-256 is required." }
     if d.mirror != "" && (!domain.fixture(d.mirror) || d.url == d.mirror ||
-        d.url.starts_with("https:") && !d.mirror.starts_with("https:")) {
+        domain.https(d.url) && !domain.https(d.mirror)) {
         return "Choose a different local mirror without downgrading HTTPS."
     }
-    if d.bearer != "" && (!domain.bearer(d.bearer) || !d.url.starts_with("https://") ||
+    if d.bearer != "" && (!domain.bearer(d.bearer) || !domain.https(d.url) ||
         d.mirror != "" || d.remember || d.imported || d.url.contains("#")) {
         return "Tokens require one memory-only HTTPS link without a fragment."
     }
@@ -73,12 +78,21 @@ pub fn Draft.overlaps(d: Draft, other: Draft) -> bool {
     d.url == other.url || d.url == other.mirror ||
         d.mirror != "" && (d.mirror == other.url || d.mirror == other.mirror)
 }
+pub fn Draft.overlap_field(d: Draft, other: Draft) -> InputField {
+    if d.url == other.url || d.url == other.mirror { .Link } else { .Mirror }
+}
 pub enum Op {
     Add(Vec<Draft>, str, bool), Pause, Resume, Cancel, Top, StartOver(str), Rename(str),
     Delete(str), Clear, Limits(Limits), Speed(u64), Reconnect, Refresh
 }
 pub struct Request { id: u64 = 0, gid: str = "", op: Op }
+@derive(Copy, Eq) pub enum InputField { Link, Mirror, Name, Folder }
 pub struct Update {
+    // Only the worker knows which memory-only sources are still available.
+    missing_sources: Vec<u64> = []
+    next: u64 = 1
+    rejected_link: Option<u64> = .None
+    rejected_field: InputField = .Name
     rows: Vec<Record> = []
     partials: Vec<Record> = []
     notice: str = ""
@@ -87,6 +101,8 @@ pub struct Update {
     limits: Limits = Limits {}
     acknowledged: bool = false
     accepted: bool = false
+    // This reply describes a status check, not a lasting failure.
+    checking: bool = false
 }
 
 @derive(Copy) enum FileOp { Stage, Available, Empty, Checkpoint, Inspect, Publish, Verify, Discard, Resume, Absent, Cleanup, Writable }

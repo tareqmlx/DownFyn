@@ -2,21 +2,41 @@ namespace transfer
 
 priv fn Queue.event(q: Queue, status: str, ack: bool, accepted: bool) -> Update {
     let e = Update { status: status.clone(), rows: q.book.jobs.clone(), partials: q.book.archives.clone(),
+        next: q.book.next, rejected_link: q.rejected_link, rejected_field: q.rejected_field,
         notice: q.notice.clone(), folder: q.book.folder.clone(), limits: q.book.limits, acknowledged: ack, accepted }
     for i in 0..e.partials.len() { e.partials[i].original = "" }
     for i in 0..e.rows.len() {
+        let j = e.rows[i]
+        if (j.state is .Paused | .Interrupted | .NeedsSource | .Failed | .Conflict) && j.original == "" {
+            let known = for source in q.sources { if source.id == j.id && source.url != "" { break true } } else { false }
+            if !known { e.missing_sources.push(j.id) }
+        }
         // Consent is visible to the UI. The worker retains the actual link.
         if e.rows[i].original != "" { e.rows[i].original = "remembered" }
     }
     move e
 }
 
+// A request can arrive while a background refresh is failing. It never
+// reached the helper, so it must not inherit the previous command's result.
+fn Queue.skipped_reply(mut q: Queue) -> Update {
+    q.reset_reply()
+    q.notice = "Request skipped during reconnection. Try again when ready."
+    let reply = q.event("Reconnecting", true, false)
+    reply.checking = true
+    move reply
+}
+
 fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, events: std.sync.Channel<Update>)
     needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
     if !r.limits(q.book.limits) { fail domain.Failure.Incompatible }
     q.recover()?
-    if events.send(q.event("Ready", false, false)) is .Err(_) { return }
+    // A manual retry was consumed by the supervisor, outside the command loop.
+    if q.reconnecting { q.notice = "Reconnected" }
+    if events.send(q.event("Ready", q.reconnecting, false)) is .Err(_) { return }
+    q.reconnecting = false
     let missed = 0u64
+    let uncertain_limit = ""
     while !requests.is_closed() {
         let active = for j in q.book.jobs { if j.live() { break true } } else { false }
         let wait = if active || missed != 0 { 900000000u64 } else { 5000000000u64 }
@@ -25,16 +45,37 @@ fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, ev
             .Ok(req) => {
                 if req.op is .Reconnect { fail domain.Failure.Offline }
                 let ok = false
-                if missed == 0 {
+                let checking = false
+                let skipped = missed != 0
+                if !skipped {
                     try { ok = q.handle(mut r, req)? } catch {
                         domain.Failure.Disk => fail domain.Failure.Disk
-                        err => { missed = 1; q.notice = if err == .Timeout { "Request timed out. Checking status." } else { "Checking transfer status. Wait before retrying." } }
+                        err => {
+                            missed = 1
+                            if q.admitted {
+                                ok = true
+                                q.notice = "Links are in the queue. Checking download status."
+                            } else if req.op is .Speed(_) {
+                                uncertain_limit = req.gid.clone()
+                                q.notice = "File limit unconfirmed. Checking the previous limit on reconnect."
+                            } else {
+                                checking = true
+                                q.notice = if err == .Timeout { "Request timed out. Checking status." }
+                                    else { "Checking transfer status. Wait before retrying." }
+                            }
+                        }
                     }
                 }
                 q.trim_history()?
+                if skipped {
+                    if events.send(q.skipped_reply()) is .Err(_) { break }
+                    continue
+                }
                 if q.notice == "" { q.notice = if ok { "Changes applied" } else { "Check the selection, link or destination and try again." } }
                 let status = if missed == 0 { "Ready" } else { "Reconnecting" }
-                if events.send(q.event(status, true, ok)) is .Err(_) { break }
+                let reply = q.event(status, true, ok)
+                reply.checking = checking
+                if events.send(move reply) is .Err(_) { break }
             }
             .Err(.Timeout) => {
                 let ok = false
@@ -42,6 +83,16 @@ fn Queue.serve(mut q: Queue, mut r: Rpc, requests: std.sync.Channel<Request>, ev
                     try {
                         if missed != 0 && !r.limits(q.book.limits) { fail domain.Failure.Offline }
                         q.refresh(mut r)?
+                        // A lost reply may have changed the running helper. Only
+                        // restore the affected live attempt in this same session.
+                        if uncertain_limit != "" {
+                            for j in q.book.jobs {
+                                if j.gid != uncertain_limit || !j.live() || j.session != r.session { continue }
+                                if !r.file_limit(j.gid, j.limit)? { fail domain.Failure.Offline }
+                                q.notice = "Restored the previous file limit."
+                            }
+                            uncertain_limit = ""
+                        }
                         q.trim_history()?
                         ok = true
                     } catch {
@@ -89,9 +140,11 @@ fn supervise(profile: str, requests: std.sync.Channel<Request>, events: std.sync
     let attempts = 0u64
     while !requests.is_closed() {
         if attempts >= 3 {
+            q.notice = "Downloads are offline. Reconnect to try again."
             if events.send(q.event("Offline", true, false)) is .Err(_) { return }
             let req = requests.recv() ?? return
             if !(req.op is .Reconnect) { continue }
+            q.reconnecting = true
             attempts = 0
         }
         if attempts != 0 { std.time.sleep(std.time.millis(attempts.to_i64() * 250)) }
@@ -150,7 +203,7 @@ pub fn worker(requests: std.sync.Channel<Request>, events: std.sync.Channel<Upda
     {
         let profile = host(0, "", 0)
         if profile == "" {
-            let _ = events.try_send(Update { status: "Offline", notice: "Profile locked or unavailable. Close other copies and try again." })
+            let _ = events.send(Update { status: "Unavailable", notice: "Profile locked or unavailable. Close other copies and reopen Downfyn." })
             return
         }
         defer { let _ = host(5, "", 0) }
@@ -161,11 +214,11 @@ pub fn worker(requests: std.sync.Channel<Request>, events: std.sync.Channel<Upda
             }
         } catch {
             domain.Failure.Incompatible => {
-                let _ = events.try_send(Update { status: "Incompatible engine", notice: "Check the installed helper and trust bundle." })
+                let _ = events.send(Update { status: "Incompatible engine", notice: "Check the installed helper and trust bundle, then reopen Downfyn." })
             }
             _ => {
                 std.sys.Stdio.eprintln("Queue storage is unavailable")
-                let _ = events.try_send(Update { status: "Offline", notice: "Could not save the queue. Check storage and restart." })
+                let _ = events.send(Update { status: "Unavailable", notice: "Could not save the queue. Check storage and reopen Downfyn." })
                 return
             }
         }

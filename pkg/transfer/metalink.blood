@@ -4,6 +4,12 @@ namespace transfer
 // the normal approval flow. No XML, external entities, paths or option maps
 // are handed to the engine. The document is never needed for replay.
 pub fn metalink(text: str) -> Option<Vec<Draft>> {
+    let full = false
+    metalink_checked(text, mut full)
+}
+
+pub fn metalink_checked(text: str, mut full: bool) -> Option<Vec<Draft>> {
+    full = false
     if text.len() == 0 || text.len() > 65536 { return .None }
     let scan = xml.Scanner.with_options(xml.Options { max_token_bytes: 8192, max_attributes: 1 })
     scan.push(std.bytes.of_str(text).view_of())
@@ -28,7 +34,8 @@ pub fn metalink(text: str) -> Option<Vec<Draft>> {
             if name == "metalink" && state == "" {
                 let ns = token.attr_qualified(buf, "xmlns") ?? return .None
                 if ns.value(buf) != "urn:ietf:params:xml:ns:metalink" { return .None }
-            } else if name == "file" && state == "metalink" && items.len() < 64 {
+            } else if name == "file" && state == "metalink" {
+                if items.len() >= 64 { full = true; return .None }
                 let attr = token.attr_qualified(buf, "name") ?? return .None
                 d = Draft { url: "", name: attr.value(buf), imported: true }
             } else if name == "hash" && state == "file" && d.checksum == "" {

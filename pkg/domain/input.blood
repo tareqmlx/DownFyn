@@ -35,11 +35,10 @@ pub fn fixture(url: str) -> bool {
     if url.len() > 8192 || source(url, false) is .Err(_) { return false }
     let parsed = std.url.parse(url) ?? return false
     if parsed.host != "127.0.0.1" { return false }
-    let scheme = parsed.scheme
     let authority = std.text.split(url, "/")[2]
     if authority == "127.0.0.1" { return true }
     let port = parsed.port ?? return false
-    authority == "127.0.0.1:${port}" && url.starts_with("${scheme}://")
+    authority == "127.0.0.1:${port}"
 }
 
 pub fn sha256_hex(value: str) -> bool {

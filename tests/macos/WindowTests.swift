@@ -209,7 +209,7 @@ final class WindowTests: XCTestCase {
         window.buttons["Hide options"].click()
         window.buttons["Review links"].click()
         XCTAssertFalse(window.buttons["Start downloads"].exists)
-        window.buttons["Options"].click()
+        XCTAssertTrue(window.buttons["Hide options"].waitForExistence(timeout: 4))
         enter("Expected SHA-256", "91d3beb88a9b2f778a6c44a1c53b63d3c79931845a9aef84b3fb414610bd1938")
         window.buttons["Hide options"].click()
         window.buttons["Review links"].click()
@@ -235,11 +235,11 @@ final class WindowTests: XCTestCase {
             XCTAssertTrue(button.waitForExistence(timeout: timeout), window.debugDescription)
             button.click()
         }
-        click("Add links")
-        let link = window.textFields.element(boundBy: 1)
+        window.typeKey("n", modifierFlags: .command)
+        let link = window.textFields["Link 1"]
         XCTAssertTrue(link.waitForExistence(timeout: 4), window.debugDescription)
-        link.click()
-        link.typeText(origin + "/slow")
+        window.typeText(origin + "/slow")
+        XCTAssertEqual(link.value as? String, origin + "/slow")
         click("Review links")
         click("Start downloads")
         click("Pause", timeout: 12)
@@ -265,11 +265,15 @@ final class WindowTests: XCTestCase {
         XCTAssertTrue(link.waitForExistence(timeout: 5))
         link.click()
         link.typeText(origin + "/empty")
+        // Clearing the history keeps the file. Check the next suggestion, then
+        // deliberately use the occupied name to exercise correction in place.
+        let filename = window.textFields["Filename 1"]
+        XCTAssertEqual(filename.value as? String, "download-2.bin")
+        filename.click()
+        filename.typeKey("a", modifierFlags: .command)
+        filename.typeText("download-1.bin")
         click("Review links")
         click("Add paused")
-        // The original completed file still occupies the proposed destination.
-        click("Edit links")
-        let filename = window.textFields["Filename 1"]
         XCTAssertTrue(filename.waitForExistence(timeout: 5))
         filename.click()
         filename.typeKey("a", modifierFlags: .command)
@@ -278,7 +282,7 @@ final class WindowTests: XCTestCase {
         click("Add paused")
         XCTAssertTrue(window.buttons["Resume"].waitForExistence(timeout: 5))
         window.typeKey("q", modifierFlags: .command)
-        click("Keep downloading")
+        click("Stay open")
         click("Cancel")
         XCTAssertTrue(window.buttons["Cancel"].waitForNonExistence(timeout: 5))
         window.typeKey("q", modifierFlags: .command)

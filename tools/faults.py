@@ -115,6 +115,10 @@ def transitions(run, program, home, origins):
             if row["state"] != expected:
                 raise RuntimeError(f"Unexpected recovery state for {case}")
             final = home / row["name"]
+            if case in ("Removed", "Changed", "WrongDigest") and row["proof"]:
+                raise RuntimeError(f"Invalid Save as offered for {case}")
+            if case == "Conflict" and not row["proof"]:
+                raise RuntimeError("Intact staged file lost its Save as option")
             if expected == "Completed":
                 build.verify(final, DIGEST)
             elif case == "Conflict":

@@ -46,6 +46,13 @@ fn Queue.forget_finished(mut q: Queue) {
     }
 }
 
+fn Record.check_staged(mut j: Record) -> bool needs { Native } {
+    if j.proof != "" && j.file(.Inspect) == j.proof { return true }
+    j.proof = ""
+    j.note = "The staged file changed or is missing. Start over or cancel. Unverified files stay untouched."
+    false
+}
+
 fn Book.publish(mut b: Book, i: u64, mut j: Record) needs { Native, sql.Db } fails { domain.Failure } {
     j.state = .Finalizing
     j.intent = .Save
@@ -75,7 +82,7 @@ fn Book.publish(mut b: Book, i: u64, mut j: Record) needs { Native, sql.Db } fai
         j.note = "Saved"
     } else {
         j.state = .Conflict
-        j.note = "Destination exists or the file changed. Choose a new name."
+        if j.check_staged() { j.note = "Could not save here. Choose a free filename." }
     }
     b.commit(i, j)?
     if j.state == .Completed { let _ = j.file(.Cleanup) }
@@ -85,6 +92,16 @@ fn Queue.recover(mut q: Queue) needs { Native, sql.Db } fails { domain.Failure }
     q.book.reconcile_deletions()
     for i in 0..q.book.jobs.len() {
         let j = q.book.jobs[i].clone()
+        if j.state == .Conflict && j.proof != "" && !j.check_staged() {
+            q.book.jobs[i] = move j
+            continue
+        }
+        if j.state == .Cancelled && j.resumable {
+            j.resumable = false
+            j.note = "Cancelled"
+            q.book.jobs[i] = move j
+            continue
+        }
         if j.state == .Finalizing {
             if j.proof != "" { q.book.publish(i, mut j)? }
             else {
@@ -101,6 +118,7 @@ fn Queue.recover(mut q: Queue) needs { Native, sql.Db } fails { domain.Failure }
         j.resumable = false
         if j.intent == .Cancel {
             j.state = .Cancelled
+            j.note = "Cancelled"
         } else if q.url(j) == "" {
             j.state = .NeedsSource
             j.note = "Supply a link to start over. Previous bytes stay separate."
@@ -108,7 +126,7 @@ fn Queue.recover(mut q: Queue) needs { Native, sql.Db } fails { domain.Failure }
             j.state = .Interrupted
             j.resumable = j.proof != "" && j.file(.Resume) != ""
             j.note = if j.resumable { "Paused after restart. Choose Resume or Start over." }
-                else { "No verified checkpoint. Start over in a new folder." }
+                else { "No verified checkpoint. Start over to download from the beginning." }
         }
         q.book.jobs[i] = move j
     }
@@ -205,6 +223,23 @@ fn name_key(name: str) -> str needs { Native } {
     std.text.lower(name)
 }
 
+// A destination refusal is recoverable. Never admit part of a batch or stop a
+// previous attempt before the replacement's private directory is usable.
+fn Record.stage_new(mut j: Record) -> bool needs { Native } {
+    j.stage = j.file(.Stage)
+    if j.stage == "" { return false }
+    if j.file(.Empty) != "" { return true }
+    let _ = j.file(.Cleanup)
+    false
+}
+
+fn Queue.reject_link(mut q: Queue, i: u64, field: InputField, reason: str) -> bool {
+    q.rejected_field = field
+    q.rejected_link = .Some(i)
+    q.notice = "Link ${i+1} · ${reason}"
+    false
+}
+
 fn Queue.prepare(mut q: Queue, rows: Vec<Draft>, folder: str, paused: bool) -> bool needs { Native, sql.Db } fails { domain.Failure } {
     if !domain.safe_folder(folder) || rows.len() == 0 || rows.len() > 64 { return false }
     let pending = Vec.new<Record>()
@@ -217,24 +252,37 @@ fn Queue.prepare(mut q: Queue, rows: Vec<Draft>, folder: str, paused: bool) -> b
             label: source.label, original: source.original ?? "", intent: if paused { .Pause } else { .Start } }
         if draft.checksum != "" { j.expected = .Some(std.text.lower(draft.checksum)) }
         if draft.imported { j.group = .Some(q.book.next) }
-        if j.file(.Available) == "" { q.notice = "Check the folder or choose a free filename."; return false }
         let key = name_key(j.name)
         if key == "" { return false }
         for k in 0..i {
-            if name_key(rows[k].name) == key || draft.overlaps(rows[k]) { return false }
+            if name_key(rows[k].name) == key { return q.reject_link(i, .Name, "Duplicate filename.") }
+            if draft.overlaps(rows[k]) {
+                return q.reject_link(i, draft.overlap_field(rows[k]), "Duplicate link or mirror.")
+            }
         }
         for old in q.book.jobs {
             if old.finished() { continue }
             let existing = q.source(old)
-            if draft.overlaps(Draft { url: existing.url, mirror: existing.mirror, name: old.name.clone() }) ||
-                (old.folder == folder && name_key(old.name) == key) {
-                q.notice = "Already in the queue. Check the link or filename."
-                return false
+            let d = Draft { url: existing.url, mirror: existing.mirror, name: old.name.clone() }
+            if draft.overlaps(d) {
+                return q.reject_link(i, draft.overlap_field(d), "This link or mirror is already in the queue.")
+            }
+            if old.folder == folder && name_key(old.name) == key {
+                return q.reject_link(i, .Name, "This filename is already in the queue.")
             }
         }
         pending.push(move j)
     }
-    let first = q.book.jobs.len()
+    for i in 0..pending.len() {
+        let staged = pending[i].stage_new()
+        if staged && pending[i].file(.Available) != "" { continue }
+        for k in 0..i { let _ = pending[k].file(.Cleanup) }
+        if !staged {
+            return q.reject_link(i, .Folder, "Choose a writable folder with free space.")
+        }
+        let _ = pending[i].file(.Cleanup)
+        return q.reject_link(i, .Name, "Choose a filename that is free in this folder.")
+    }
     for i in 0..pending.len() {
         q.sources.push(Source { id: pending[i].id, url: rows[i].url.clone(),
             mirror: rows[i].mirror.clone(), bearer: rows[i].bearer.clone() })
@@ -243,18 +291,20 @@ fn Queue.prepare(mut q: Queue, rows: Vec<Draft>, folder: str, paused: bool) -> b
     }
     q.book.folder = folder.clone()
     q.book.save()?
-    for i in first..q.book.jobs.len() {
-        let stage = q.book.jobs[i].file(.Stage)
-        if stage == "" { fail domain.Failure.Disk }
-        q.book.jobs[i].stage = move stage
-    }
-    q.book.save()?
     true
 }
 
 fn Record.clear_partial(mut j: Record) {
     j.proof = ""
     j.resumable = false
+    j.bytes = 0
+    j.speed = 0
+    j.note = match j.state {
+        .Cancelled => "Cancelled. Partial data deleted."
+        .NeedsSource => "Partial data deleted. Supply a link to start over."
+        .Failed => if j.note != "" { j.note.clone() } else { "Partial data deleted. Start over to try again." }
+        _ => "Partial data deleted. Start over to try again."
+    }
     j.intent = if j.state == .Cancelled { .Cancel } else { .Pause }
 }
 
@@ -303,13 +353,28 @@ fn Queue.remove_partial(mut q: Queue, gid: str) -> bool needs { Native, sql.Db }
     false
 }
 
-fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+fn Rpc.file_limit(mut r: Rpc, gid: str, speed: u64) -> bool needs { Native } fails { domain.Failure } {
+    if !domain.valid_gid(gid) || speed > 1048576 { return false }
+    let ack = r.call("changeOption", ",\"${gid}\",{\"max-download-limit\":\"${speed}K\"}")?
+    ack.as_str() == .Some("OK")
+}
+
+fn Queue.reset_reply(mut q: Queue) {
     q.notice = ""
+    q.admitted = false
+    q.rejected_link = .None
+    q.rejected_field = .Name
+}
+
+fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+    q.reset_reply()
     match req.op {
         .Refresh => { q.refresh(mut r)?; return true }
         .Add(rows, folder, paused) => {
             let first = q.book.jobs.len()
             if !q.prepare(rows, folder, paused)? { return false }
+            // The whole batch is durable before the first helper call.
+            q.admitted = true
             for index in first..q.book.jobs.len() { q.submit(mut r, index, false)? }
             return true
         }
@@ -339,11 +404,16 @@ fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, 
         let cmd: domain.Command = .Observe
         match req.op {
             .Rename(name) if j.state == .Conflict && j.proof != "" && domain.safe_name(name) => {
-                if j.file(.Inspect) != j.proof { return false }
+                if !j.check_staged() {
+                    q.notice = j.note.clone()
+                    q.book.commit(i, j)?
+                    return false
+                }
                 j.name = name.clone()
                 // Re-run the OS policy for the new extension before publishing.
                 j.proof = ""
                 q.book.publish(i, mut j)?
+                q.notice = if j.state == .Completed { "Saved ${j.name}" } else { j.note.clone() }
                 return j.state == .Completed
             }
             .StartOver(raw) if j.state is .Failed | .Interrupted | .NeedsSource | .Paused || j.unverified() => {
@@ -359,15 +429,22 @@ fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, 
                 let fresh = Record { id: j.id, gid: random_gid(), name: j.name.clone(), folder: j.folder.clone(),
                     label: src.label, original: src.original ?? "", limit: j.limit, expected: j.expected.clone(), group: j.group }
                 if fresh.file(.Available) == "" {
-                    q.notice = "Check the folder or choose a free filename."
+                    q.notice = "Check the destination folder. If a file with this name already exists, move it before starting over."
                     return false
                 }
+                if !fresh.stage_new() {
+                    q.notice = "Cannot start over. Check folder permissions and free space. The previous attempt is unchanged."
+                    return false
+                }
+                let committed = false
+                defer { if !committed { let _ = fresh.file(.Cleanup) } }
                 if j.live() {
                     j.intent = .Cancel
                     q.book.commit(i, j)?
                     let stopped = r.action(j, .Cancel)?
                     q.apply(mut r, i, stopped)?
                     if stopped.snap.status != .Removed { return false }
+                    q.notice = ""
                     j = q.book.jobs[i].clone()
                 }
                 if j.partial() { j.original = ""; q.book.archives.push(j.clone()) }
@@ -377,17 +454,18 @@ fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, 
                 }
                 q.sources.push(Source { id: j.id, url: move url, mirror })
                 q.book.commit(i, fresh)?
-                fresh.stage = fresh.file(.Stage)
-                if fresh.stage == "" { fail domain.Failure.Disk }
-                q.book.commit(i, fresh)?
+                committed = true
                 q.submit(mut r, i, false)?
                 return true
             }
             .Speed(speed) if j.live() && speed <= 1048576 => {
+                if !r.file_limit(j.gid, speed)? {
+                    q.notice = "Could not confirm the file limit. The previous limit is still saved."
+                    return false
+                }
                 j.limit = speed
                 q.book.commit(i, j)?
-                let ack = r.call("changeOption", ",\"${j.gid}\",{\"max-download-limit\":\"${speed}K\"}")?
-                return ack.as_str() == .Some("OK")
+                return true
             }
             .Resume if j.state == .Interrupted && j.resumable => {
                 if j.file(.Resume) == "" { return false }
@@ -412,7 +490,8 @@ fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, 
             }
             .Cancel if j.live() => { cmd = .Cancel; j.intent = .Cancel }
             .Cancel if j.state is .Interrupted | .NeedsSource || j.unverified() => {
-                if j.unverified() { j.note = "Cancelled. Unverified files were left untouched." }
+                j.note = if j.unverified() { "Cancelled. Unverified files were left untouched." } else { "Cancelled" }
+                j.resumable = false
                 j.state = .Cancelled
                 j.intent = .Cancel
                 q.book.commit(i, j)?

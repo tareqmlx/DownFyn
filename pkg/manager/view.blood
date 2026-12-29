@@ -1,19 +1,38 @@
 namespace manager
 
-@derive(Copy) struct Styles { title: ui.StyleId, heading: ui.StyleId, muted: ui.StyleId, panel: ui.StyleId, field: ui.StyleId, root: ui.StyleId }
+@derive(Copy) struct Styles { title: ui.StyleId, warning: ui.StyleId, good: ui.StyleId, caption: ui.StyleId, heading: ui.StyleId, muted: ui.StyleId, panel: ui.StyleId, field: ui.StyleId, hint: ui.StyleId, root: ui.StyleId }
 
 fn styles(mut v: ui.View<Msg>) -> Styles {
     let t = ui.Theme.dark()
+    let field = ui.Style { bg: .Some(t.bg), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(0x71717d, 1.0)) }
+    let hint = field
+    hint.color = .Some(t.muted)
     Styles {
         title: v.style(ui.Style { font: ui.Font.sized(23.0, ui.FACE_SEMIBOLD) })
         heading: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+        warning: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffac92, 1.0)) })
+        good: v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x83dbbd, 1.0)) })
+        caption: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color.from_rgb(0xc4c4cf, 1.0)) })
         muted: v.style(ui.Style { color: .Some(t.muted) })
         root: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
         panel: v.style(ui.Style { bg: .Some(t.surface), radius: 12.0, pad: ui.Insets.all(15.0),
             border_w: 1.0, border: .Some(t.border) })
-        field: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0),
-            border_w: 1.0, border: .Some(t.border) })
+        field: v.style(field)
+        hint: v.style(hint)
     }
+}
+
+fn Styles.input(st: Styles, value: str) -> ui.StyleId {
+    if value == "" { st.hint } else { st.field }
+}
+
+fn error_for(m: Model, st: Styles, mut v: ui.View<Msg>, key: str, id: ui.Id) {
+    if m.invalid == id { v.text(key, m.validation_text, st.warning) }
+}
+
+fn filter_name(filter: Filter) -> str {
+    match filter { .All => "All", .Active => "Active", .Paused => "Paused", .Finished => "Finished", .Attention => "Needs attention" }
 }
 
 fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
@@ -22,12 +41,33 @@ fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
 fn primary(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
     ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Primary }, .Dark, move msg)
 }
-fn short(text: str, max: u64) -> str {
-    if text.len() <= max { return text.clone() }
-    let n = std.bytes.utf8_safe_prefix_len(std.bytes.of_str(text).view_of(), max)
-    let part = text[0..n].clone()
-    "${part}…"
+fn choice(mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
+    let t = ui.Theme.dark()
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        bg: .Some(if selected { ui.Color.from_rgb(0x293749, 1.0) } else { t.surface })
+        border: .Some(if selected { ui.Color.from_rgb(0x8cbbfa, 1.0) } else { ui.Color.from_rgb(0x45454f, 1.0) })
+        color: .Some(t.text), focus_for: v.scope_id().child(key)
+        hover_bg: .Some(ui.Color.from_rgb(0x363946, 1.0))
+        radius: 7.0, border_w: if selected { 2.0 } else { 1.0 }, pad: ui.Insets.xy(10.0, 5.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed(32.0), style, move msg)
+    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
 }
+
+fn heading(mut v: ui.View<Msg>, key: str, text: str, st: Styles) {
+    v.text(key, text, st.heading)
+    v.describe_heading()
+}
+
+fn warning(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Danger }, .Dark, move msg)
+}
+
+fn pager(mut v: ui.View<Msg>, key: str, label: str, disabled: bool, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { disabled }, .Dark, move msg)
+}
+
 fn status(s: transfer.State) -> str {
     match s {
         .Submitting => "Submitting"
@@ -43,35 +83,31 @@ fn status(s: transfer.State) -> str {
         .Interrupted => "Paused after restart"
     }
 }
-fn metrics(j: transfer.Record) -> str {
-    let total = if j.total == 0 && j.state != .Completed { "unknown" } else { "${j.total}" }
-    let text = "${j.bytes} / ${total} B"
-    if j.state == .Running && j.speed != 0 {
-        text.push("   ·   ${j.speed / 1024} KiB/s")
-        if j.total > j.bytes { text.push("   ·   ${(j.total - j.bytes) / j.speed}s left") }
-    }
-    move text
+fn state_style(st: Styles, state: transfer.State) -> ui.StyleId {
+    if attention(state) { st.warning } else if state == .Completed { st.good } else { st.muted }
 }
 
 fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
     let review = m.page == .Review
-    v.text("heading", if review { "Confirm downloads" } else { "Add links" }, st.heading)
-    v.label("Internal build  ·  Local fixtures only. HTTP is unencrypted.")
+    heading(mut v, "heading", if review { "Confirm downloads" } else { "Add links" }, st)
+    v.label("Local test links only  ·  Use 127.0.0.1 over HTTP or HTTPS. HTTP is unencrypted.")
     v.text("privacy", "Links stay in memory unless remembered. A saved link may contain secrets.", st.muted)
     v.text("restart", "After exit, a forgotten link must be re-entered and the transfer starts from zero.", st.muted)
     if !review {
+        v.text("folder-label", "Destination folder", st.caption)
         v.row("destination", ui.Box { gap: 8.0 }) { mut v =>
-            v.field("folder", "Destination folder", m.folder, ui.FieldSpec { style: st.field }, |move s| .Folder(move s))
+            v.field("folder", "Destination folder", m.folder, ui.FieldSpec { style: st.input(m.folder) }, |move s| .Folder(move s))
             button(mut v, "pick", "Choose folder", .Pick)
         }
-        v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
+        error_for(m, st, mut v, "folder-error", ui.key("root").child("destination").child("folder"))
+        v.row("tools", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             button(mut v, "paste", "Paste links", .Paste)
-            button(mut v, "append", "Another link", .Append)
-            if m.drafts.len() == 1 && m.drafts[0].url == "" {
-                button(mut v, "metalink", "Paste Metalink", .Import)
-            }
+            v.text("hint", "One link per clipboard line", st.muted)
             v.space()
-            v.label("One link per line")
+            if m.drafts.len() < 64 { button(mut v, "append", "Another link", .Append) }
+            else { v.label("64-link limit reached") }
+            if m.pristine() { button(mut v, "metalink", "Paste Metalink", .Import) }
+            else { button(mut v, "discard", "Discard links…", .Discard) }
         }
     } else { v.label("Save to ${m.folder}") }
     let end = if m.batch_first + 2 < m.drafts.len() { m.batch_first + 2 } else { m.drafts.len() }
@@ -88,37 +124,56 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
             if review {
                 v.text("name", d.name, st.heading)
                 let consent = if d.remember { "Remember full link" } else { "Memory only" }
-                let scheme = if d.url.starts_with("https:") { "HTTPS" } else { "HTTP" }
+                let scheme = if domain.https(d.url) { "HTTPS" } else { "HTTP" }
                 v.label("${scheme}  ·  ${consent}")
                 if d.mirror != "" { v.label("One fallback mirror · Memory only") }
                 if d.bearer != "" { v.label("HTTPS bearer token · First request only, never forwarded") }
                 if d.checksum != "" { v.label("SHA-256  ${d.checksum}") }
             } else {
-                v.row("source", ui.Box { gap: 8.0 }) { mut v =>
-                    v.field("url", "Link ${i+1}", d.url, ui.FieldSpec { style: st.field }, |move s| .Link(i, move s))
+                v.row("source", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("label", "Link ${i+1}", .Fixed(78.0), .Hug, st.caption)
+                    v.field("url", "Link ${i+1}", d.url, ui.FieldSpec { style: st.input(d.url) }, |move s| .Link(i, move s))
                     if m.drafts.len() > 1 { button(mut v, "drop", "Remove link", .Drop(i)) }
                 }
+                let row = ui.key("root").index(i)
+                error_for(m, st, mut v, "url-error", row.child("source").child("url"))
                 v.row("output", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-                    v.field("name", "Filename ${i+1}", d.name, ui.FieldSpec { style: st.field }, |move s| .Filename(i, move s))
-                    if d.bearer == "" { v.toggle_on("remember", "Remember link", d.remember, |b| .Remember(i, b)) }
+                    v.text_box("label", "Filename", .Fixed(74.0), .Hug, st.caption)
+                    v.field("name", "Filename ${i+1}", d.name, ui.FieldSpec { style: st.input(d.name) }, |move s| .Filename(i, move s))
+                    if d.bearer == "" && domain.fixture(d.url) {
+                        v.col("consent", ui.Box { w: .Fixed(152.0) }) { mut v =>
+                            ui.kit.checkbox(mut v, "remember", "Remember link", if d.remember { .Checked } else { .Unchecked }, .Remember(i, !d.remember), .Dark)
+                        }
+                    }
                     button(mut v, "options", if m.options == .Some(i) { "Hide options" } else { "Options" }, .Options(i))
                 }
+                error_for(m, st, mut v, "name-error", row.child("output").child("name"))
                 if m.options == .Some(i) {
-                    v.field("checksum", "Expected SHA-256", d.checksum, ui.FieldSpec { style: st.field }, |move s| .Checksum(i, move s))
+                    v.text("hash-label", "Expected SHA-256", st.caption)
+                    v.field("checksum", "Expected SHA-256", d.checksum, ui.FieldSpec { style: st.input(d.checksum) }, |move s| .Checksum(i, move s))
+                    error_for(m, st, mut v, "hash-error", row.child("checksum"))
                     if d.bearer == "" {
-                        v.field("mirror", "Fallback mirror (memory only)", d.mirror, ui.FieldSpec { style: st.field }, |move s| .Mirror(i, move s))
+                        v.text("mirror-label", "Fallback mirror · Memory only", st.caption)
+                        v.field("mirror", "Fallback mirror (memory only)", d.mirror, ui.FieldSpec { style: st.input(d.mirror) }, |move s| .Mirror(i, move s))
+                        error_for(m, st, mut v, "mirror-error", row.child("mirror"))
                         v.text("hint", "Use a trusted SHA-256 for both copies. Verify the hash before starting.", st.muted)
                     }
-                    if !d.imported && d.mirror == "" && !d.remember && d.url.starts_with("https://") {
+                    if !d.imported && d.mirror == "" && !d.remember && domain.https(d.url) {
                         button(mut v, "token", if d.bearer == "" { "Paste test bearer token" } else { "Remove token" }, .Token(i))
                     }
                 }
                 if d.bearer != "" { v.label("Token attached · Editing the link removes it") }
-                if d.url != "" && m.problem(i) != "" { v.label(m.problem(i)) }
+                let problem = m.problem(i)
+                if m.invalid.is_none() && d.url != "" && problem != "" { v.text("problem", "Link ${i+1} · ${problem}", st.warning) }
             }
         }
     }
     if review { v.label("A resume or retry can mix versions if a server changes a file without changing its size.") }
+    if m.unavailable() {
+        button(mut v, "back", if review { "Edit links" } else { "Back to queue" }, .Back)
+        return
+    }
+    if m.submitting { v.text("busy", "Adding this batch. Your links are held until the queue replies.", st.caption); return }
     v.row("submit", ui.Box { gap: 10.0 }) { mut v =>
         if review && end < m.drafts.len() {
             primary(mut v, "more", "Continue review", .PageBy(true))
@@ -128,66 +183,138 @@ fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
             button(mut v, "paused", "Add paused", .Submit(true))
             button(mut v, "back", "Edit links", .Back)
         } else {
-            primary(mut v, "review", "Review links", .Show(.Review))
+            if m.initialized || m.data.status == "Ready" { primary(mut v, "review", "Review links", .Show(.Review)) }
+            else { v.text("wait", "Waiting for the saved folder and queue before review.", st.muted) }
             button(mut v, "back", "Back to queue", .Back)
         }
     }
+    if review && !m.refused_control.is_none() { v.text("submit-refusal", m.message, st.warning) }
 }
 
 fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
-    v.col("details", ui.Box { style: st.panel, gap: 10.0 }) { mut v =>
-        v.row("heading", ui.Box { align: .Center }) { mut v =>
-            v.text("name", short(j.name, 45), st.heading)
-            v.space()
-            v.label(status(j.state))
-        }
+    v.col_at("details", j.id, ui.Box { style: st.panel, gap: 10.0 }) { mut v =>
+        if m.outside_filter { v.text("outside", "Selected download is outside this filter.", st.warning) }
+        heading(mut v, "name", j.name, st)
         let memory = if j.original != "" { "Remembered" } else { "Link not saved" }
-        v.text("meta", "${j.label}   ·   ${memory}   ·   ${metrics(j)}", st.muted)
-        if j.total != 0 { ui.kit.progress_bar(mut v, "progress", j.bytes.to_f32() / j.total.to_f32(), 0.0, .Dark) }
+        v.row("meta", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("status", status(j.state), state_style(st, j.state))
+            v.text("source", "${j.label}  ·  ${memory}", st.muted)
+            v.space()
+            let size = if j.state == .Completed { "${size_text(j.bytes)} (${j.bytes} bytes)" } else { "${j.bytes} bytes" }
+            v.text("bytes", size, st.muted)
+        }
+        if j.total != 0 {
+            ui.kit.progress_bar(mut v, "progress", j.bytes.to_f32() / j.total.to_f32(), 0.0, .Dark)
+            v.decorative()
+        }
+        if j.state != .Completed { v.text("progress-text", metrics(j), st.caption) }
         if j.group is .Some(group) { v.label("Metalink import #${group}") }
         if j.expected is .Some(hash) { v.label("SHA-256  ${hash}") }
-        if j.note != "" { v.label(j.note) }
+        if j.note != "" && j.note != "Saved" && (m.refused_control.is_none() || j.note != m.message) {
+            v.text("note", j.note, state_style(st, j.state))
+        }
         if j.state == .Completed { v.label(j.path()) }
-        if j.state is .Failed | .Interrupted | .NeedsSource || j.unverified() {
-            v.field("replacement", "New link for a fresh start", m.input, ui.FieldSpec { style: st.field }, |move s| .Replacement(move s))
+        if replaceable(j) {
+            v.text("replacement-label", "New link for a fresh start", st.caption)
+            v.field("replacement", "New link for a fresh start", m.input, ui.FieldSpec { style: st.input(m.input) }, |move s| .Replacement(move s))
+        }
+        error_for(m, st, mut v, "replacement-error", detail_id(j.id).child("replacement"))
+        if !m.can_restart(j.id) && (replaceable(j) || j.state == .Paused) {
+            let hint = if replaceable(j) {
+                "Enter a new link above to start over. If a token is required, use Add links."
+            } else { "Original link unavailable. Use Add links for a new authenticated download." }
+            v.text("source-hint", hint, st.muted)
         }
         if j.state == .Conflict && j.proof != "" {
-            v.field("rename", "New filename", m.rename, ui.FieldSpec { style: st.field }, |move s| .Rename(move s))
+            v.text("rename-label", "New filename", st.caption)
+            v.field("rename", "New filename", m.rename, ui.FieldSpec { style: st.input(m.rename) }, |move s| .Rename(move s))
         }
+        error_for(m, st, mut v, "rename-error", detail_id(j.id).child("rename"))
         v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
             if j.state is .Running | .Queued { primary(mut v, "pause", "Pause", .Send(.Pause)) }
             if j.state == .Queued { button(mut v, "top", "Move to top", .Send(.Top)) }
-            if j.state == .Paused || j.resumable { primary(mut v, "resume", "Resume", .Resume) }
-            if j.state is .Failed | .Interrupted | .NeedsSource | .Paused || j.unverified() {
+            if resumable(j) { primary(mut v, "resume", "Resume", .Resume) }
+            if replaceable(j) {
                 button(mut v, "retry", "Start over", .Send(.StartOver(m.input.clone())))
+            } else if j.state == .Paused && m.can_restart(j.id) {
+                button(mut v, "retry", "Start over", .Send(.StartOver("")))
             }
             if j.live() || j.state is .Interrupted | .NeedsSource || j.unverified() {
                 button(mut v, "cancel", "Cancel", .Send(.Cancel))
             }
             if j.state == .Conflict && j.proof != "" { button(mut v, "save", "Save as", .Send(.Rename(m.rename.clone()))) }
-            if j.partial() { button(mut v, "delete", "Delete partial data", .Delete(j.gid.clone())) }
+            if j.partial() { delete_action(mut v, j) }
             if j.state == .Completed {
                 primary(mut v, "reveal", "Reveal file", .Reveal(j.path()))
                 button(mut v, "copy", "Copy path", .Copy(j.path()))
             }
         }
+        if !m.refused_control.is_none() { v.text("refusal", m.message, st.warning) }
         if j.live() {
             v.row("rate", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.text("label", "File limit in KiB/s", st.muted)
-                v.field("value", "File speed", m.item_speed, ui.FieldSpec { style: st.field, w: .Fixed(96.0) }, |move s| .ItemSpeed(move s))
+                v.field("value", "File limit in KiB/s", m.item_speed, ui.FieldSpec { style: st.input(m.item_speed), w: .Fixed(96.0) }, |move s| .ItemSpeed(move s))
                 button(mut v, "apply", "Apply limit", .ApplySpeed)
+                v.text("hint", "0 for unlimited", st.muted)
             }
+            error_for(m, st, mut v, "rate-error", detail_id(j.id).child("rate").child("value"))
+        }
+    }
+}
+
+fn delete_action(mut v: ui.View<Msg>, j: transfer.Record) {
+    button(mut v, "delete", "Delete partial data", .Delete(j.gid.clone()))
+    v.describe(0, "${j.name} · ${j.bytes} bytes · Attempt ${j.gid}")
+}
+
+fn partial_summary(mut v: ui.View<Msg>, j: transfer.Record, st: Styles) {
+    v.text("name", j.name, st.heading)
+    v.text("size", "${size_text(j.bytes)} saved (${j.bytes} bytes)  ·  Attempt ${j.gid}", st.caption)
+    v.text("folder", j.folder, st.muted)
+}
+
+fn retained(m: Model, st: Styles, mut v: ui.View<Msg>) {
+    let count = m.data.partials.len()
+    if count == 0 { return }
+    let first = if m.partial_first < count { m.partial_first } else { 0u64 }
+    let end = std.num.min<u64>(first+5, count)
+    v.row("partial-pages", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        heading(mut v, "title", "Retained partial downloads", st)
+        v.space()
+        if count > 5 {
+            pager(mut v, "prev", "Previous partials", first == 0, .Partials(false))
+            v.label("${first+1}–${end} of ${count}")
+            pager(mut v, "next", "Next partials", end == count, .Partials(true))
+        }
+    }
+    for i in first..end {
+        let old = m.data.partials[i].clone()
+        v.col(old.gid, ui.Box { style: st.panel, gap: 6.0 }) { mut v =>
+            partial_summary(mut v, old, st)
+            delete_action(mut v, old)
         }
     }
 }
 
 fn queue(m: Model, st: Styles, mut v: ui.View<Msg>) {
-    v.row("filters", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        v.field("search", "Search filenames", m.query, ui.FieldSpec { style: st.field }, |move s| .Search(move s))
-        for filter in [Filter.All, .Active, .Paused, .Finished] {
-            let name = match filter { .All => "All", .Active => "Active", .Paused => "Paused jobs", .Finished => "Finished" }
-            if filter == m.filter { primary(mut v, name, name, .FilterBy(filter)) }
-            else { button(mut v, name, name, .FilterBy(filter)) }
+    if m.unavailable() { heading(mut v, "unavailable", "Your queue is unavailable", st); return }
+    if m.data.rows.len() == 0 && m.data.status == "Starting" {
+        v.text("loading", "Loading your queue…", st.muted)
+        return
+    }
+    let count = 0u64
+    let finished = false
+    for row in m.data.rows {
+        if attention(row.state) { count += 1 }
+        if row.finished() { finished = true }
+    }
+    v.row("filters", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+        v.field("search", "Search filenames", m.query, ui.FieldSpec { style: st.input(m.query) }, |move s| .Search(move s))
+        if m.query != "" || m.filter != .All { button(mut v, "reset", "Reset", .Reset) }
+        for filter in [Filter.All, .Active, .Paused, .Finished, .Attention] {
+            let name = filter_name(filter)
+            let label = if filter == .Attention { "${name} (${count})" } else { name.clone() }
+            choice(mut v, name, label, filter == m.filter, .FilterBy(filter))
         }
     }
     let shown = m.matches()
@@ -205,48 +332,58 @@ fn queue(m: Model, st: Styles, mut v: ui.View<Msg>) {
         v.list("jobs", ui.Box { h: .Fixed((end-first).to_f32()*40.0) }, at) { mut v =>
             for k in first..end {
                 let row = m.data.rows[shown[k]].clone()
-                v.row_ix(row.id, ui.Box { h: .Fixed(40.0), align: .Center, gap: 14.0 }) { mut v =>
-                    let label = short(row.name, 32)
-                    if row.id == m.selected { primary(mut v, "select", label, .Select(row.id)) }
-                    else { button(mut v, "select", label, .Select(row.id)) }
-                    v.text("status", status(row.state), st.muted)
+                v.row_ix(row.id, ui.Box { h: .Fixed(40.0), align: .Center, gap: 10.0 }) { mut v =>
+                    let chosen = row.id == m.selected
+                    let t = ui.Theme.dark()
+                    let style = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                        bg: .Some(if chosen { ui.Color.from_rgb(0x293749, 1.0) } else { t.surface })
+                        hover_bg: .Some(ui.Color.from_rgb(0x363946, 1.0))
+                        color: .Some(t.text), radius: 6.0, pad: ui.Insets.xy(10.0, 5.0)
+                        border: .Some(if chosen { ui.Color.from_rgb(0x8cbbfa, 1.0) } else { t.border })
+                        border_w: if chosen { 2.0 } else { 1.0 }, focus_for: v.scope_id().child("select")
+                    })
+                    v.button_box("select", short(row.name, 22), .Fixed(198.0), .Fixed(32.0), style, .Select(row.id))
+                    v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.name)
+                    v.text("status", status(row.state), state_style(st, row.state))
                     v.space()
-                    v.label(metrics(row))
+                    v.text("metrics", metrics(row), st.caption)
                 }
             }
         }
         if shown.len() > 5 {
             v.row("pages", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                button(mut v, "prev", "Previous", .PageBy(false))
+                pager(mut v, "prev", "Previous", first == 0, .PageBy(false))
                 v.label("${first+1}–${end} of ${shown.len()}")
-                button(mut v, "next", "Next", .PageBy(true))
+                pager(mut v, "next", "Next", end == shown.len(), .PageBy(true))
             }
         }
-        if m.current() is .Some(j) { details(m, j, st, mut v) }
     }
-    if m.data.rows.len() != 0 { button(mut v, "clear", "Clear finished history", .Send(.Clear)) }
-    for i in 0..m.data.partials.len() {
-        let old = m.data.partials[i].clone()
-        v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.label("Retained partial · ${old.name}")
-            button(mut v, "delete", "Delete partial data", .Delete(old.gid.clone()))
-        }
-    }
+    if m.current() is .Some(j) { details(m, j, st, mut v) }
+    if finished { button(mut v, "clear", "Clear finished history", .Send(.Clear)) }
+    retained(m, st, mut v)
 }
 
 fn settings(m: Model, st: Styles, mut v: ui.View<Msg>) {
     v.col("limits", ui.Box { style: st.panel, gap: 12.0 }) { mut v =>
-        v.text("heading", "Transfer settings", st.heading)
+        heading(mut v, "heading", "Transfer settings", st)
         v.label("Simultaneous downloads · 1 to 10")
-        v.field("jobs", "Simultaneous downloads", m.jobs, ui.FieldSpec { style: st.field }, |move s| .Jobs(move s))
+        v.field("jobs", "Simultaneous downloads", m.jobs, ui.FieldSpec { style: st.input(m.jobs) }, |move s| .Jobs(move s))
+        error_for(m, st, mut v, "jobs-error", ui.key("root").child("limits").child("jobs"))
         v.label("Total bandwidth in KiB/s · 0 for unlimited")
-        v.field("speed", "Bandwidth limit", m.speed, ui.FieldSpec { style: st.field }, |move s| .Speed(move s))
+        v.field("speed", "Bandwidth limit", m.speed, ui.FieldSpec { style: st.input(m.speed) }, |move s| .Speed(move s))
+        error_for(m, st, mut v, "speed-error", ui.key("root").child("limits").child("speed"))
         v.text("policy", "One connection per file. Files are never split across servers.", st.muted)
-        v.toggle("motion", "Reduce motion", m.reduced, |b| .Motion(b))
+        ui.kit.checkbox(mut v, "motion", "Reduce motion", if m.reduced { .Checked } else { .Unchecked }, .Motion(!m.reduced), .Dark)
+        let saved = m.data.limits
+        if (std.num.parse_u64(m.jobs) ?? 0) != saved.jobs || (std.num.parse_u64(m.speed) ?? 1048577) != saved.speed ||
+            m.reduced != (saved.reduced ?? true) {
+            v.text("unsaved", "Unsaved changes · Motion previews immediately. Limits apply on save.", st.warning)
+        }
         primary(mut v, "save", "Save settings", .Save)
     }
     v.col("capabilities", ui.Box { style: st.panel, gap: 9.0 }) { mut v =>
-        v.text("title", "Available in this build", st.heading)
+        heading(mut v, "title", "Available in this build", st)
         v.label("Local HTTP(S) fixtures · SHA-256 · Fallback mirror · Metalink 4 · Test HTTPS tokens")
         v.text("scope", "External sites, FTP and SFTP await transport and identity checks.", st.muted)
         v.text("peers", "Peer sharing and magnets are disabled. This helper polls for updates without WebSockets.", st.muted)
@@ -258,46 +395,94 @@ fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
     let st = styles(mut v)
     let mac = std.os.target() is .MacOs
     let mods = ui.Mods { cmd: mac, ctrl: !mac }
-    v.scroll("root", ui.Box { h: .Fill, gap: 15.0, style: st.root }) { mut v =>
+    v.scroll("root", ui.Box { h: .Fill, gap: 12.0, style: st.root }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Back)
         v.key(.Char('n'), mods, .Show(.Add))
         v.key(.Char(','), mods, .Show(.Settings))
         v.key(.Char('w'), mods, .Close)
         v.key(.Char('q'), mods, .Close)
-        v.key(.PageDown, ui.Mods {}, .PageBy(true))
-        v.key(.PageUp, ui.Mods {}, .PageBy(false))
+        v.key(.PageDown, ui.Mods {}, .Scroll(true))
+        v.key(.PageUp, ui.Mods {}, .Scroll(false))
         v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.text("title", "Downfyn", st.title)
-            v.text("status", m.data.status, st.muted)
+            v.text("status", if m.data.status == "Reconnecting" { "Reconnecting automatically" } else { m.data.status }, st.muted)
+            if m.data.status == "Offline" {
+                if m.pending && m.operation == .Reconnect { v.text("waiting", "Connecting…", st.muted) }
+                else { button(mut v, "retry", "Reconnect", .Send(.Reconnect)) }
+            }
             v.space()
-            button(mut v, "queue", "Queue", .Show(.Queue))
-            button(mut v, "settings", "Settings", .Show(.Settings))
-            primary(mut v, "add", "Add links", .Show(.Add))
+            if !m.confirming() {
+                choice(mut v, "queue", "Queue", m.page == .Queue, .Show(.Queue))
+                choice(mut v, "settings", "Settings", m.page == .Settings, .Show(.Settings))
+                if m.page == .Queue && m.data.status == "Ready" && m.data.rows.len() == 0 { primary(mut v, "add", "Add links", .Show(.Add)) }
+                else if !m.unavailable() || m.has_drafts() { choice(mut v, "add", "Add links", m.page is .Add | .Review, .Show(.Add)) }
+            }
         }
-        if m.message != "" { v.text("message", m.message, st.muted) }
-        if m.data.status == "Offline" { button(mut v, "retry", "Reconnect", .Send(.Reconnect)) }
+        if m.data.status is "Unavailable" | "Incompatible engine" { v.text("diagnostic", m.data.notice, st.warning) }
+        // Keep the form at the same height while an inline error is being
+        // corrected. Status announcements are independent of this banner.
+        else if m.message != "" && m.invalid.is_none() && m.refused_control.is_none() {
+            v.text("message", m.message, if m.error { st.warning } else { st.muted })
+        }
         match m.page {
             .Queue => queue(m, st, mut v)
             .Add | .Review => add(m, st, mut v)
             .Settings => settings(m, st, mut v)
+            .Discard => {
+                heading(mut v, "heading", "Discard these links?", st)
+                v.label("The links, names, tokens and checksums in this draft will be cleared.")
+                button(mut v, "keep", "Keep editing", .Back)
+                warning(mut v, "discard", "Discard links", .ConfirmDiscard)
+            }
             .Quit => {
-                v.text("heading", "Quit and stop transfers?", st.heading)
-                v.label("Downloads will stay paused until you choose what to do on restart.")
-                primary(mut v, "stay", "Keep downloading", .Back)
+                heading(mut v, "heading", "Quit Downfyn?", st)
+                let unsaved = 0u64
+                let live = 0u64
+                for j in m.data.rows {
+                    if j.live() {
+                        live += 1
+                        if j.original == "" { unsaved += 1 }
+                    }
+                }
+                if live > 0 { v.label("Quitting stops all transfers. Resume requires a saved link and a valid checkpoint.") }
+                if unsaved > 0 { v.text("forgotten", "Without a saved link (${unsaved}), you must re-enter the link and start from zero.", st.warning) }
+                if m.has_drafts() { v.text("drafts", "Unsaved link edits will be lost.", st.warning) }
+                if m.pending { v.label("A request is still being processed.") }
+                if m.input != "" || m.rename != "" { v.text("recovery", "Unsaved recovery edits will be lost.", st.warning) }
+                button(mut v, "stay", "Stay open", .Back)
                 button(mut v, "exit", "Quit Downfyn", .Exit)
             }
             .Resume => {
-                v.text("heading", "Resume this download?", st.heading)
-                v.label("The original file may have changed without changing size. Resuming can mix two versions.")
-                primary(mut v, "confirm", "Resume transfer", .Send(.Resume))
-                button(mut v, "fresh", "Start over", .Send(.StartOver("")))
+                if m.confirming_request() { v.label("Processing this download…"); return }
+                if m.current() is .Some(j) && j.gid == m.resume_gid && resumable(j) {
+                    heading(mut v, "heading", "Resume ${j.name}?", st)
+                    v.label("${size_text(j.bytes)} saved  ·  Resume uses the original link.")
+                    v.text("risk", "If the source changed without changing size, resuming can mix two versions.", st.warning)
+                    if j.expected is .Some(_) { v.label("A file that fails the SHA-256 check will not be saved.") }
+                    let raw = if replaceable(j) { m.input.clone() } else { "" }
+                    let fresh = raw != "" || m.can_restart(j.id)
+                    if !fresh { v.label("For a new authenticated download, use Add links.") }
+                    else { v.label(if raw == "" { "Start over uses the original link." } else { "Start over uses your new link." }) }
+                    primary(mut v, "confirm", "Resume transfer", .Send(.Resume))
+                    if fresh { button(mut v, "fresh", "Start over", .Send(.StartOver(move raw))) }
+                }
                 button(mut v, "stay", "Stay paused", .Back)
             }
             .Delete => {
-                v.text("heading", "Permanently delete this partial download?", st.heading)
-                v.label("Only the staged bytes and their checkpoint will be removed.")
-                button(mut v, "keep", "Keep partial", .Back)
-                button(mut v, "confirm", "Confirm deletion", .Send(.Delete(m.deleting.clone())))
+                if m.confirming_request() { v.label("Deleting partial data…"); return }
+                heading(mut v, "heading", "Permanently delete this partial download?", st)
+                let target: Option<transfer.Record> = .None
+                for j in m.data.rows { if j.gid == m.deleting && j.partial() { target = .Some(j.clone()) } }
+                for j in m.data.partials { if j.gid == m.deleting { target = .Some(j.clone()) } }
+                if target is .Some(j) {
+                    v.col("attempt", ui.Box { style: st.panel, gap: 8.0 }) { mut v => partial_summary(mut v, j, st) }
+                    v.label("Only these staged bytes and their checkpoint will be removed.")
+                    button(mut v, "keep", "Keep partial", .Back)
+                    warning(mut v, "confirm", "Confirm deletion", .Send(.Delete(m.deleting.clone())))
+                } else {
+                    v.label("This partial download is no longer available.")
+                    button(mut v, "keep", "Back to queue", .Back)
+                }
             }
         }
     }
