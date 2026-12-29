@@ -1,0 +1,355 @@
+namespace transfer
+
+fn Book.commit(mut b: Book, i: u64, item: Record) needs { sql.Db, Native } fails { domain.Failure } {
+    b.jobs[i] = item.clone()
+    b.jobs[i].updated = now()
+    b.save()?
+}
+
+fn Book.prune(mut b: Book, clear: bool) needs { Native } {
+    let t = now()
+    let kept = 0u64
+    let i = b.jobs.len()
+    while i > 0 {
+        i -= 1
+        if !b.jobs[i].finished() { continue }
+        let stale = t > b.jobs[i].updated && t - b.jobs[i].updated > 2592000
+        if clear || stale || kept >= 1000 {
+            let old = b.jobs.try_remove(i) ?? continue
+            if old.partial() {
+                old.original = ""
+                b.archives.push(move old)
+            }
+        } else { kept += 1 }
+    }
+}
+
+fn Book.publish(mut b: Book, i: u64, mut j: Record) needs { Native, sql.Db } fails { domain.Failure } {
+    j.state = .Finalizing
+    j.intent = .Save
+    b.commit(i, j)?
+    if j.proof == "" {
+        j.proof = j.file(.Inspect)
+        if j.proof == "" {
+            j.state = .Conflict
+            j.note = "File check failed. Start over or cancel. Unverified files stay untouched."
+            b.commit(i, j)?
+            return
+        }
+        // The OS policy, identity and digest must be committed before moving.
+        b.commit(i, j)?
+    }
+    if j.file(.Verify) != "" || (j.file(.Publish) != "" && j.file(.Verify) != "") {
+        j.state = .Completed
+        j.note = "Saved"
+    } else {
+        j.state = .Conflict
+        j.note = "Destination exists or the file changed. Choose a new name."
+    }
+    b.commit(i, j)?
+}
+
+fn Queue.recover(mut q: Queue) needs { Native, sql.Db } fails { domain.Failure } {
+    q.book.reconcile_deletions()
+    for i in 0..q.book.jobs.len() {
+        let j = q.book.jobs[i].clone()
+        if j.state == .Finalizing {
+            if j.proof != "" { q.book.publish(i, mut j)? }
+            else {
+                j.state = .Conflict
+                j.note = "File check interrupted. Start over or cancel. Unverified files stay untouched."
+                q.book.commit(i, j)?
+            }
+        }
+    }
+    for i in 0..q.book.jobs.len() {
+        let j = q.book.jobs[i].clone()
+        if !j.live() && !(j.state is .Interrupted | .NeedsSource | .Failed) { continue }
+        j.speed = 0
+        j.resumable = false
+        if j.intent == .Cancel {
+            j.state = .Cancelled
+        } else if q.url(j) == "" {
+            j.state = .NeedsSource
+            j.note = "Supply a link to start over. Previous bytes stay separate."
+        } else if j.state != .Failed {
+            j.state = .Interrupted
+            j.resumable = j.proof != "" && j.file(.Resume) != ""
+            j.note = if j.resumable { "Paused after restart. Choose Resume or Start over." }
+                else { "No verified checkpoint. Start over in a new folder." }
+        }
+        q.book.jobs[i] = move j
+    }
+    q.book.prune(false)
+    q.book.clean = false
+    q.book.save()?
+}
+
+fn Queue.apply(mut q: Queue, mut rpc: Rpc, i: u64, s: Status) needs { Native, sql.Db } fails { domain.Failure } {
+    let j = q.book.jobs[i].clone()
+    if !j.live() || j.gid != s.gid || j.session != rpc.session { fail domain.Failure.StaleSession }
+    let old = j.state
+    j.bytes = s.snap.bytes
+    j.total = s.snap.total ?? 0
+    j.speed = s.snap.speed
+    j.note = ""
+    j.state = match s.snap.status {
+        .Waiting => .Queued
+        .Active => .Running
+        .Paused => .Paused
+        .Removed => .Cancelled
+        .Complete => .Finalizing
+        .Error => .Failed
+    }
+    if j.state == .Paused && old != .Paused && j.bytes != 0 {
+        j.proof = j.file(.Checkpoint)
+    }
+    if j.state == .Finalizing {
+        j.proof = ""
+        q.book.publish(i, mut j)?
+        q.notice = if j.state == .Completed { "Saved ${j.name}" } else { j.note.clone() }
+    } else if j.finished() {
+        j.proof = j.file(.Checkpoint)
+        j.note = if j.state == .Cancelled { "Cancelled. Partial data retained if available." }
+            else if s.error == "8" { "Server refused ranges. Start over." }
+            else if s.error == "9" || s.error == "16" { "Check destination permissions and free space." }
+            else { "Transfer failed. Check the link and start over." }
+        q.notice = j.note.clone()
+        q.book.commit(i, j)?
+    } else if j.state != old || now() >= j.updated + 5 {
+        q.book.commit(i, j)?
+    } else { q.book.jobs[i] = j.clone() }
+    if s.snap.status is .Removed | .Complete | .Error {
+        let _ = rpc.call("removeDownloadResult", ",\"${j.gid}\"") ?? std.json.Value.Null
+    }
+}
+
+fn Queue.refresh(mut q: Queue, mut r: Rpc) needs { Native, sql.Db } fails { domain.Failure } {
+    let statuses = r.observe()?
+    for i in 0..q.book.jobs.len() {
+        if !q.book.jobs[i].live() { continue }
+        let gid = q.book.jobs[i].gid.clone()
+        let found = for row in statuses {
+            if row.gid == gid { q.apply(mut r, i, row)?; break true }
+        } else { false }
+        if !found {
+            let row = r.status(gid)?
+            q.apply(mut r, i, row)?
+        }
+    }
+}
+
+fn Queue.submit(mut q: Queue, mut r: Rpc, i: u64, resume: bool) needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+    let j = q.book.jobs[i].clone()
+    let url = q.url(j)
+    j.session = r.session.clone()
+    j.state = .Submitting
+    j.resumable = false
+    q.book.commit(i, j)?
+    let paused = r.add(j, url, resume)?
+    q.apply(mut r, i, paused)?
+    if j.intent == .Start {
+        let next = r.action(q.book.jobs[i], .Resume)?
+        q.apply(mut r, i, next)?
+    }
+}
+
+fn Queue.prepare(mut q: Queue, rows: Vec<Draft>, folder: str, paused: bool) -> bool needs { Native, sql.Db } fails { domain.Failure } {
+    if !domain.safe_folder(folder) || rows.len() == 0 || rows.len() > 64 { return false }
+    let pending = Vec.new<Record>()
+    for i in 0..rows.len() {
+        let draft = rows[i].clone()
+        if !domain.fixture(draft.url) || !domain.safe_name(draft.name) { return false }
+        let .Ok(source) = domain.source(draft.url, draft.remember) else { return false }
+        let j = Record { id: q.book.next + i, gid: random_gid(), name: draft.name.clone(), folder: folder.clone(),
+            label: source.label, original: source.original ?? "", intent: if paused { .Pause } else { .Start } }
+        if j.file(.Available) == "" { q.notice = "Check the folder or choose a free filename."; return false }
+        for k in 0..i {
+            if std.text.lower(rows[k].name) == std.text.lower(j.name) || draft.url == rows[k].url { return false }
+        }
+        for old in q.book.jobs {
+            if !old.finished() && (q.url(old) == draft.url ||
+                (old.folder == folder && std.text.lower(old.name) == std.text.lower(j.name))) {
+                q.notice = "Already in the queue. Check the link or filename."
+                return false
+            }
+        }
+        pending.push(move j)
+    }
+    let first = q.book.jobs.len()
+    for i in 0..pending.len() {
+        q.sources.push(Source { id: pending[i].id, url: rows[i].url.clone() })
+        q.book.jobs.push(pending[i].clone())
+        q.book.next += 1
+    }
+    q.book.folder = folder.clone()
+    q.book.save()?
+    for i in first..q.book.jobs.len() {
+        let stage = q.book.jobs[i].file(.Stage)
+        if stage == "" { fail domain.Failure.Disk }
+        q.book.jobs[i].stage = move stage
+    }
+    q.book.save()?
+    true
+}
+
+fn Record.clear_partial(mut j: Record) {
+    j.proof = ""
+    j.resumable = false
+    j.intent = if j.state == .Cancelled { .Cancel } else { .Pause }
+}
+
+// A crash can separate the unlink from the final database save. Never repeat
+// a deletion on startup. Only reconcile absence under the original stage ID.
+fn Book.reconcile_deletions(mut b: Book) needs { Native } {
+    let i = b.archives.len()
+    while i > 0 {
+        i -= 1
+        if b.archives[i].intent == .Delete && b.archives[i].file(.Absent) != "" {
+            let _ = b.archives.try_remove(i)
+        }
+    }
+    for k in 0..b.jobs.len() {
+        if b.jobs[k].intent == .Delete && b.jobs[k].partial() && b.jobs[k].file(.Absent) != "" {
+            b.jobs[k].clear_partial()
+        }
+    }
+}
+
+fn Record.discard(j: Record) -> bool needs { Native } {
+    j.file(.Discard) != "" || j.file(.Absent) != ""
+}
+
+fn Queue.remove_partial(mut q: Queue, gid: str) -> bool needs { Native, sql.Db } fails { domain.Failure } {
+    for i in 0..q.book.archives.len() {
+        if q.book.archives[i].gid != gid { continue }
+        q.book.archives[i].intent = .Delete
+        q.book.save()?
+        if !q.book.archives[i].discard() { return false }
+        let _ = q.book.archives.try_remove(i)
+        q.book.save()?
+        return true
+    }
+    for i in 0..q.book.jobs.len() {
+        if q.book.jobs[i].gid != gid || !q.book.jobs[i].partial() { continue }
+        q.book.jobs[i].intent = .Delete
+        q.book.save()?
+        if !q.book.jobs[i].discard() { return false }
+        q.book.jobs[i].clear_partial()
+        q.book.save()?
+        return true
+    }
+    false
+}
+
+fn Queue.handle(mut q: Queue, mut r: Rpc, req: Request) -> bool needs { Native, sql.Db, std.sys.Clock } fails { domain.Failure } {
+    q.notice = ""
+    match req.op {
+        .Refresh => { q.refresh(mut r)?; return true }
+        .Add(rows, folder, paused) => {
+            let first = q.book.jobs.len()
+            if !q.prepare(rows, folder, paused)? { return false }
+            for index in first..q.book.jobs.len() { q.submit(mut r, index, false)? }
+            return true
+        }
+        .Limits(limits) => {
+            if limits.jobs < 1 || limits.jobs > 10 || limits.speed > 1048576 { return false }
+            q.book.limits = limits
+            q.book.save()?
+            return r.limits(limits)
+        }
+        .Delete(gid) => return q.remove_partial(gid)?
+        .Clear => {
+            q.book.prune(true)
+            let keep = Vec.new<Source>()
+            for j in q.book.jobs { keep.push(Source { id: j.id, url: q.url(j) }) }
+            q.sources = move keep
+            q.book.save()?
+            return true
+        }
+        _ => {}
+    }
+    for i in 0..q.book.jobs.len() {
+        let j = q.book.jobs[i].clone()
+        if j.id != req.id || j.gid != req.gid { continue }
+        let cmd: domain.Command = .Observe
+        match req.op {
+            .Rename(name) if j.state == .Conflict && j.proof != "" && domain.safe_name(name) => {
+                if j.file(.Inspect) != j.proof { return false }
+                j.name = name.clone()
+                // Re-run the OS policy for the new extension before publishing.
+                j.proof = ""
+                q.book.publish(i, mut j)?
+                return j.state == .Completed
+            }
+            .StartOver(raw) if j.state is .Failed | .Interrupted | .NeedsSource | .Paused || j.unverified() => {
+                let url = if raw != "" { raw.clone() } else { q.url(j) }
+                if !domain.fixture(url) { return false }
+                if j.live() {
+                    j.intent = .Cancel
+                    q.book.commit(i, j)?
+                    let stopped = r.action(j, .Cancel)?
+                    q.apply(mut r, i, stopped)?
+                    if stopped.snap.status != .Removed { return false }
+                    j = q.book.jobs[i].clone()
+                }
+                let .Ok(src) = domain.source(url, raw == "" && j.original != "") else { return false }
+                let fresh = Record { id: j.id, gid: random_gid(), name: j.name.clone(), folder: j.folder.clone(),
+                    label: src.label, original: src.original ?? "", limit: j.limit }
+                if fresh.file(.Available) == "" { return false }
+                if j.partial() { j.original = ""; q.book.archives.push(j.clone()) }
+                for k in 0..q.sources.len() {
+                    if q.sources[k].id == j.id { q.sources[k].id = 0; q.sources[k].url = "" }
+                }
+                q.sources.push(Source { id: j.id, url: move url })
+                q.book.commit(i, fresh)?
+                fresh.stage = fresh.file(.Stage)
+                if fresh.stage == "" { fail domain.Failure.Disk }
+                q.book.commit(i, fresh)?
+                q.submit(mut r, i, false)?
+                return true
+            }
+            .Speed(speed) if j.live() && speed <= 1048576 => {
+                j.limit = speed
+                q.book.commit(i, j)?
+                let ack = r.call("changeOption", ",\"${j.gid}\",{\"max-download-limit\":\"${speed}K\"}")?
+                return ack.as_str() == .Some("OK")
+            }
+            .Resume if j.state == .Interrupted && j.resumable => {
+                if j.file(.Resume) == "" { return false }
+                q.book.jobs[i].intent = .Start
+                q.submit(mut r, i, true)?
+                return true
+            }
+            .Pause if j.state is .Running | .Queued => { cmd = .Pause; j.intent = .Pause }
+            .Resume if j.state == .Paused => {
+                if j.bytes > 0 && (j.proof == "" || j.file(.Checkpoint) != j.proof) {
+                    q.notice = "The partial file changed. Start over to keep it separate."
+                    return false
+                }
+                cmd = .Resume
+                j.intent = .Start
+            }
+            .Cancel if j.live() => { cmd = .Cancel; j.intent = .Cancel }
+            .Cancel if j.state is .Interrupted | .NeedsSource || j.unverified() => {
+                if j.unverified() { j.note = "Cancelled. Unverified files were left untouched." }
+                j.state = .Cancelled
+                j.intent = .Cancel
+                q.book.commit(i, j)?
+                return true
+            }
+            .Top if j.state == .Queued => { cmd = .Move(0); j.intent = .Move }
+            _ => return false
+        }
+        q.book.commit(i, j)?
+        let status = r.action(j, cmd)?
+        q.apply(mut r, i, status)?
+        if cmd is .Move(_) && status.snap.status == .Waiting {
+            let moved = q.book.jobs.remove(i) ?? return false
+            q.book.jobs.insert(0, move moved) ?? return false
+            q.book.save()?
+        }
+        return true
+    }
+    false
+}

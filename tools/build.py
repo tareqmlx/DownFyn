@@ -153,7 +153,7 @@ def compile_all():
     blood("lint")
     blood("test")
     blood("test", "--release")
-    for name in ("store", "probe", "downfyn"):
+    for name in ("store", "probe", "downfyn", "manager", "driver"):
         filename = "Downfyn" if name == "downfyn" else name
         blood("build", name + ".main", "--release", "-o", BUILD / (filename + EXT))
 

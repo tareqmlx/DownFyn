@@ -1,5 +1,9 @@
 # Desktop qualification · 29 December 2026
 
+[Integrated app implementation and checks](desktop.md) · [Mac test results](evidence/macos-manager.md)
+
+The matrix below records the earlier feasibility proof. Its hashes, counts and source inventory apply to that build only.
+
 ## Evidence by target
 
 | Target and native environment | Executed | Remaining blocker and acceptance test |
@@ -11,7 +15,7 @@
 
 The Mac was the only available native host. The [workflow](../.github/workflows/native.yml) checks out the triggering revision on each runner and tests the extracted archives. The Windows WARP and Linux virtual-display runs exercise their respective window systems. They cannot qualify GPU hardware or replace clean-account runs. [The Linux script](../tests/linux/smoke.sh) unsets the other display variable for each run so the Wayland test cannot fall back to X11.
 
-The local run used a modified working tree based on `6ed48fe`. The [source inventory](evidence/macos-source.sha256) records the non-evidence files. Verify it from the repository root with `shasum -a 256 --check docs/evidence/macos-source.sha256`. **HOSTED** requires passing results and matching clean commit IDs from all three runners. **INPUTS** still needs actual Windows and Linux SDK, package, runtime DLL and driver inventories. **DISTRIBUTION** requires [redistribution review and signing identities](decisions.md). **TLS-UPDATE** remains open for a verified upstream patch release and repeat testing. Desktop reservations and external approvals remain unconfirmed.
+The local run used a modified working tree based on `6ed48fe`. The [source inventory](evidence/macos-source.sha256) records the non-evidence files. On that source snapshot, verify it from the repository root with `shasum -a 256 --check docs/evidence/macos-source.sha256`. **HOSTED** requires passing results and matching clean commit IDs from all three runners. **INPUTS** still needs actual Windows and Linux SDK, package, runtime DLL and driver inventories. **DISTRIBUTION** requires [redistribution review and signing identities](decisions.md). **TLS-UPDATE** remains open for a verified upstream patch release and repeat testing. Desktop reservations and external approvals remain unconfirmed.
 
 ## Reproduction
 

@@ -119,4 +119,112 @@ final class WindowTests: XCTestCase {
         window.typeKey(.escape, modifierFlags: [])
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 6))
     }
+
+    @MainActor
+    func testManager() throws {
+        continueAfterFailure = false
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let app = XCUIApplication(url: project.appendingPathComponent("Manager.app"))
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 12) ||
+                      app.wait(for: .runningBackground, timeout: 3))
+        app.activate()
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        let origin = try String(contentsOf: project.appendingPathComponent("origin.txt"), encoding: .utf8)
+        func click(_ name: String, timeout: TimeInterval = 6) {
+            let button = window.buttons[name].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: timeout), window.debugDescription)
+            button.click()
+        }
+        click("Add links")
+        let link = window.textFields.element(boundBy: 1)
+        XCTAssertTrue(link.waitForExistence(timeout: 4), window.debugDescription)
+        link.click()
+        link.typeText(origin + "/slow")
+        click("Review links")
+        click("Start downloads")
+        click("Pause", timeout: 12)
+        click("Resume")
+        click("Resume transfer")
+        XCTAssertTrue(window.buttons["Reveal file"].waitForExistence(timeout: 22), window.debugDescription)
+        let search = window.textFields["Search filenames"]
+        XCTAssertTrue(search.waitForExistence(timeout: 4))
+        search.click()
+        search.typeText("missing")
+        XCTAssertTrue(window.buttons["download-1.bin"].waitForNonExistence(timeout: 5))
+        search.typeKey("a", modifierFlags: .command)
+        search.typeKey(.delete, modifierFlags: [])
+        click("Finished")
+        click("download-1.bin")
+        click("Clear finished history")
+        XCTAssertTrue(window.buttons["download-1.bin"].waitForNonExistence(timeout: 5))
+
+        click("Settings")
+        click("Save settings")
+        XCTAssertTrue(window.buttons["Save settings"].waitForNonExistence(timeout: 5))
+        window.typeKey("n", modifierFlags: .command)
+        XCTAssertTrue(link.waitForExistence(timeout: 5))
+        link.click()
+        link.typeText(origin + "/empty")
+        click("Review links")
+        click("Add paused")
+        // The original completed file still occupies the proposed destination.
+        click("Edit links")
+        let filename = window.textFields["Filename 1"]
+        XCTAssertTrue(filename.waitForExistence(timeout: 5))
+        filename.click()
+        filename.typeKey("a", modifierFlags: .command)
+        filename.typeText("second.bin")
+        click("Review links")
+        click("Add paused")
+        XCTAssertTrue(window.buttons["Resume"].waitForExistence(timeout: 5))
+        window.typeKey("q", modifierFlags: .command)
+        click("Keep downloading")
+        click("Cancel")
+        XCTAssertTrue(window.buttons["Cancel"].waitForNonExistence(timeout: 5))
+        window.typeKey("q", modifierFlags: .command)
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
+    }
+
+    @MainActor
+    func testInstalledUpgrade() throws {
+        continueAfterFailure = false
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let marker = project.appendingPathComponent("upgrade-path.txt")
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: marker.path),
+                          "Requires both the retained baseline and the current DMG")
+        let path = try String(contentsOf: marker, encoding: .utf8)
+        for version in 0...1 {
+            let bundle = URL(fileURLWithPath: path)
+            let installed = bundle.deletingLastPathComponent().appendingPathComponent("installed\(version)")
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                FileManager.default.fileExists(atPath: installed.path)
+            }, object: nil)
+            wait(for: [ready], timeout: 10)
+            let app = XCUIApplication(url: bundle)
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15) ||
+                          app.wait(for: .runningBackground, timeout: 3))
+            app.activate()
+            let window = app.windows.firstMatch
+            XCTAssertTrue(window.waitForExistence(timeout: 8))
+            if version == 0 {
+                window.buttons["Add links"].click()
+                let link = window.textFields["Link 1"]
+                XCTAssertTrue(link.waitForExistence(timeout: 5))
+                link.click()
+                link.typeText("http://127.0.0.1:49152/never-start")
+                window.buttons["Review links"].click()
+                window.buttons["Add paused"].click()
+                XCTAssertTrue(window.buttons["Resume"].waitForExistence(timeout: 6), window.debugDescription)
+                window.typeKey("q", modifierFlags: .command)
+                window.buttons["Quit Downfyn"].click()
+            } else {
+                XCTAssertTrue(window.buttons["download-1.bin"].waitForExistence(timeout: 8))
+                XCTAssertTrue(window.buttons["Start over"].exists)
+                XCTAssertFalse(window.buttons["Resume"].exists)
+                window.typeKey("q", modifierFlags: .command)
+            }
+            XCTAssertTrue(app.wait(for: .notRunning, timeout: 15))
+        }
+    }
 }

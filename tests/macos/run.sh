@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 case "${1:-}" in
-  ""|testChecklist|testCloseWhilePending|testDownload|testResizeAndScroll) ;;
+  ""|testInstalledUpgrade|testManager|testChecklist|testCloseWhilePending|testDownload|testResizeAndScroll) ;;
   *) echo "Unknown WindowTests case" >&2; exit 2 ;;
 esac
 project="$PWD/.local/automation"

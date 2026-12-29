@@ -27,17 +27,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.13'
-      - run: python -m unittest discover -s tests
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 pkg-config libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers weston xvfb xauth
+          sudo apt-get install -y clang-19 lld-19 pkg-config libglib2.0-dev libssl-dev libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers weston xvfb xauth
           chmod +x tools/wgpu-cc
       - if: runner.os == 'Windows'
         uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
         with:
           msystem: UCRT64
           install: make patch perl tar xz gzip diffutils mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+      - run: python -m unittest discover -s tests
       - run: python tools/build.py fetch
       - if: runner.os == 'Windows'
         shell: msys2 {0}
@@ -46,6 +46,10 @@ jobs:
         run: bash engine/build.sh
       - run: python tools/build.py compile
       - run: python tools/build.py package
+      - name: Exercise the integrated worker and restart policy
+        run: python -m tools.verify_manager
+      - name: Build internal installer locally
+        run: python -m tools.desktop
       - run: git diff --quiet HEAD
       - name: Test relocated archive
         run: python -m tools.qualify test

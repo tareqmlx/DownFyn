@@ -1,0 +1,125 @@
+namespace transfer
+
+@derive(Copy, Eq, std.Json) pub enum State {
+    Submitting, Queued, Running, Paused, Failed, Cancelled, Finalizing, Completed, Conflict, NeedsSource, Interrupted
+}
+@derive(Copy, Eq, std.Json) enum Intent { Start, Pause, Cancel, Move, Save, Delete }
+@derive(std.Json) pub struct Record {
+    id: u64
+    gid: str
+    session: str = ""
+    name: str
+    folder: str
+    label: str
+    original: str = ""
+    state: State = .Submitting
+    intent: Intent = .Start
+    stage: str = ""
+    proof: str = ""
+    total: u64 = 0
+    bytes: u64 = 0
+    speed: u64 = 0
+    limit: u64 = 0
+    updated: u64 = 0
+    note: str = ""
+    resumable: bool = false
+}
+@derive(std.Json, Copy) pub struct Limits { jobs: u64 = 2, speed: u64 = 0, reduced: Option<bool> = .None }
+@derive(std.Json) struct Book {
+    next: u64 = 1
+    jobs: Vec<Record> = []
+    archives: Vec<Record> = []
+    limits: Limits = Limits {}
+    folder: str = ""
+    clean: bool = true
+}
+struct Source { id: u64, url: str }
+struct Queue {
+    book: Book = Book {}
+    sources: Vec<Source> = []
+    notice: str = ""
+}
+pub struct Draft { url: str, name: str, remember: bool = false }
+pub enum Op {
+    Add(Vec<Draft>, str, bool), Pause, Resume, Cancel, Top, StartOver(str), Rename(str),
+    Delete(str), Clear, Limits(Limits), Speed(u64), Reconnect, Refresh
+}
+pub struct Request { id: u64 = 0, gid: str = "", op: Op }
+pub struct Update {
+    rows: Vec<Record> = []
+    partials: Vec<Record> = []
+    notice: str = ""
+    status: str = "Starting"
+    folder: str = ""
+    limits: Limits = Limits {}
+    acknowledged: bool = false
+    accepted: bool = false
+}
+
+@derive(Copy) enum FileOp { Stage, Available, Empty, Checkpoint, Inspect, Publish, Verify, Discard, Resume, Absent }
+
+fn Record.file(j: Record, op: FileOp) -> str needs { Native } {
+    if !domain.safe_name(j.name) || !domain.safe_folder(j.folder) || !domain.valid_gid(j.gid) { return "" }
+    let code: i32 = match op {
+        .Stage => 10
+        .Available => 11
+        .Empty => 12
+        .Checkpoint => 13
+        .Inspect => 14
+        .Publish => 15
+        .Verify => 16
+        .Discard => 17
+        .Resume => 18
+        .Absent => 19
+    }
+    host(code, "${j.folder}\n${j.gid}\n${j.name}\n${j.stage}\n${j.proof}", if code == 18 { j.total } else { j.bytes })
+}
+
+pub fn Record.path(j: Record) -> str { join(j.folder, j.name) }
+fn Record.dir(j: Record) -> str { join(j.folder, ".downfyn-${j.gid}") }
+pub fn Record.live(j: Record) -> bool { j.state is .Submitting | .Queued | .Running | .Paused }
+pub fn Record.finished(j: Record) -> bool { j.state is .Completed | .Cancelled | .Failed }
+pub fn Record.unverified(j: Record) -> bool { j.state == .Conflict && j.proof == "" }
+pub fn Record.partial(j: Record) -> bool {
+    (j.state is .Failed | .Cancelled | .Interrupted | .NeedsSource) && j.proof != ""
+}
+
+fn Queue.url(q: Queue, j: Record) -> str {
+    for s in q.sources { if s.id == j.id { return s.url.clone() } }
+    j.original.clone()
+}
+
+fn Book.save(b: Book) needs { sql.Db } fails { domain.Failure } {
+    let data = std.json.encode(b)
+    let rows = sql.exec("UPDATE queue SET payload=? WHERE id=1", [sql.text(data)]) ?? fail domain.Failure.Disk
+    if rows != 1 { fail domain.Failure.Disk }
+}
+
+fn load() -> Book needs { sql.Db, sql.sqlite.Sqlite } fails { domain.Failure } {
+    try {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 ||
+            sql.sqlite.Sqlite.pragma_str("journal_mode")? != "wal" { fail domain.Failure.Disk }
+        sql.exec_script("CREATE TABLE IF NOT EXISTS queue (id INTEGER PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL)")?
+        if sql.scalar<i64>("SELECT count(*) FROM queue", [])? == 0 {
+            let _ = sql.exec("INSERT INTO queue VALUES(1,2,?)", [sql.text(std.json.encode(Book {}))])?
+        }
+        let version = sql.scalar<i64>("SELECT version FROM queue WHERE id=1", [])?
+        if version == 1 {
+            upgrade()?
+        } else if version != 2 { fail domain.Failure.Incompatible }
+        let raw = sql.scalar<str>("SELECT payload FROM queue WHERE id=1", [])?
+        std.json.decode<Book>(raw) ?? fail domain.Failure.Disk
+    } catch { _ => fail domain.Failure.Disk }
+}
+
+
+// Version 1 stored the same serialized intent without an upgrade snapshot.
+// A failed migration must roll back both the backup and the version change.
+fn upgrade() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let _ = tx.exec(sql.frag("CREATE TABLE IF NOT EXISTS upgrade_backup (payload TEXT NOT NULL)"))?
+        let _ = tx.exec(sql.frag("INSERT INTO upgrade_backup SELECT payload FROM queue WHERE id=1"))?
+        let _ = tx.exec(sql.frag("UPDATE queue SET version=2 WHERE id=1"))?
+    })?
+}

@@ -1,0 +1,19 @@
+namespace domain
+
+test "names reject device aliases, path tricks and bidi overrides" {
+    for bad in ["", "..", "../x", "sub/file", "a\\b", "a:b", "LPT1.txt", "nUl.bin", "CON .jpg",
+                "COM¹", "t.", "file ", "a\u{202e}exe", "x\ny", ".downfyn-private", "a*"] {
+        assert !safe_name(bad)
+    }
+    for good in ["receipt.pdf", "تقرير.bin", "測試 1", "COM10.zip"] { assert safe_name(good) }
+    assert !safe_folder("/tmp\nother")
+}
+
+test "the internal engine accepts only unambiguous loopback URLs" {
+    assert fixture("https://127.0.0.1:49152/fixture?dummy=1")
+    assert fixture("http://127.0.0.1/empty")
+    for raw in ["ftp://127.0.0.1/a", "http://127.0.0.1.example.invalid/file", "https://127.1/file",
+                "http://x@127.0.0.1/a", "http://127.0.0.1:99999/", "https://example.invalid/"] {
+        assert !fixture(raw)
+    }
+}

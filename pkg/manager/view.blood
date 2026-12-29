@@ -1,0 +1,266 @@
+namespace manager
+
+@derive(Copy) struct Styles { title: ui.StyleId, heading: ui.StyleId, muted: ui.StyleId, panel: ui.StyleId, field: ui.StyleId, root: ui.StyleId }
+
+fn styles(mut v: ui.View<Msg>) -> Styles {
+    let t = ui.Theme.dark()
+    Styles {
+        title: v.style(ui.Style { font: ui.Font.sized(23.0, ui.FACE_SEMIBOLD) })
+        heading: v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
+        muted: v.style(ui.Style { color: .Some(t.muted) })
+        root: v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+        panel: v.style(ui.Style { bg: .Some(t.surface), radius: 12.0, pad: ui.Insets.all(15.0),
+            border_w: 1.0, border: .Some(t.border) })
+        field: v.style(ui.Style { bg: .Some(t.bg), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0),
+            border_w: 1.0, border: .Some(t.border) })
+    }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle {}, .Dark, move msg)
+}
+fn primary(mut v: ui.View<Msg>, key: str, title: str, move msg: Msg) {
+    ui.kit.button(mut v, key, title, ui.kit.ButtonStyle { kind: .Primary }, .Dark, move msg)
+}
+fn short(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let n = std.bytes.utf8_safe_prefix_len(std.bytes.of_str(text).view_of(), max)
+    let part = text[0..n].clone()
+    "${part}…"
+}
+fn status(s: transfer.State) -> str {
+    match s {
+        .Submitting => "Submitting"
+        .Running => "Downloading"
+        .Queued => "Queued"
+        .Paused => "Paused"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+        .Finalizing => "Finalizing"
+        .Completed => "Completed"
+        .Conflict => "Conflict"
+        .NeedsSource => "Needs source"
+        .Interrupted => "Paused after restart"
+    }
+}
+fn metrics(j: transfer.Record) -> str {
+    let total = if j.total == 0 && j.state != .Completed { "unknown" } else { "${j.total}" }
+    let text = "${j.bytes} / ${total} B"
+    if j.state == .Running && j.speed != 0 {
+        text.push("   ·   ${j.speed / 1024} KiB/s")
+        if j.total > j.bytes { text.push("   ·   ${(j.total - j.bytes) / j.speed}s left") }
+    }
+    move text
+}
+
+fn add(m: Model, st: Styles, mut v: ui.View<Msg>) {
+    let review = m.page == .Review
+    v.text("heading", if review { "Confirm downloads" } else { "Add links" }, st.heading)
+    v.label("Internal build  ·  Local fixtures only. HTTP is unencrypted.")
+    v.text("privacy", "Links stay in memory unless remembered. A saved link may contain secrets.", st.muted)
+    v.text("restart", "After exit, a forgotten link must be re-entered and the transfer starts from zero.", st.muted)
+    if !review {
+        v.row("destination", ui.Box { gap: 8.0 }) { mut v =>
+            v.field("folder", "Destination folder", m.folder, ui.FieldSpec { style: st.field }, |move s| .Folder(move s))
+            button(mut v, "pick", "Choose folder", .Pick)
+        }
+        v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "paste", "Paste links", .Paste)
+            button(mut v, "append", "Another link", .Append)
+            v.space()
+            v.label("One link per line")
+        }
+    } else { v.label("Save to ${m.folder}") }
+    for i in 0..m.drafts.len() {
+        let d = m.drafts[i].clone()
+        v.col_ix(i, ui.Box { gap: 10.0, style: st.panel }) { mut v =>
+            if review {
+                v.text("name", d.name, st.heading)
+                let consent = if d.remember { "Remember full link" } else { "Memory only" }
+                let scheme = if d.url.starts_with("https:") { "HTTPS" } else { "HTTP" }
+                v.label("${scheme}  ·  ${consent}")
+            } else {
+                v.row("source", ui.Box { gap: 8.0 }) { mut v =>
+                    v.field("url", "Link ${i+1}", d.url, ui.FieldSpec { style: st.field }, |move s| .Link(i, move s))
+                    if m.drafts.len() > 1 { button(mut v, "drop", "Remove link", .Drop(i)) }
+                }
+                v.row("output", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.field("name", "Filename ${i+1}", d.name, ui.FieldSpec { style: st.field }, |move s| .Filename(i, move s))
+                    v.toggle_on("remember", "Remember link", d.remember, |b| .Remember(i, b))
+                }
+                if d.url != "" && m.problem(i) != "" { v.label(m.problem(i)) }
+            }
+        }
+    }
+    if review { v.label("A resume or retry can mix versions if a server changes a file without changing its size.") }
+    v.row("submit", ui.Box { gap: 10.0 }) { mut v =>
+        if review {
+            primary(mut v, "start", "Start downloads", .Submit(false))
+            button(mut v, "paused", "Add paused", .Submit(true))
+            button(mut v, "back", "Edit links", .Back)
+        } else {
+            primary(mut v, "review", "Review links", .Show(.Review))
+            button(mut v, "back", "Back to queue", .Back)
+        }
+    }
+}
+
+fn details(m: Model, j: transfer.Record, st: Styles, mut v: ui.View<Msg>) {
+    v.col("details", ui.Box { style: st.panel, gap: 10.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center }) { mut v =>
+            v.text("name", short(j.name, 45), st.heading)
+            v.space()
+            v.label(status(j.state))
+        }
+        let memory = if j.original != "" { "Remembered" } else { "Link not saved" }
+        v.text("meta", "${j.label}   ·   ${memory}   ·   ${metrics(j)}", st.muted)
+        if j.total != 0 { ui.kit.progress_bar(mut v, "progress", j.bytes.to_f32() / j.total.to_f32(), 0.0, .Dark) }
+        if j.note != "" { v.label(j.note) }
+        if j.state == .Completed { v.label(j.path()) }
+        if j.state is .Failed | .Interrupted | .NeedsSource || j.unverified() {
+            v.field("replacement", "New link for a fresh start", m.input, ui.FieldSpec { style: st.field }, |move s| .Replacement(move s))
+        }
+        if j.state == .Conflict && j.proof != "" {
+            v.field("rename", "New filename", m.rename, ui.FieldSpec { style: st.field }, |move s| .Rename(move s))
+        }
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            if j.state is .Running | .Queued { primary(mut v, "pause", "Pause", .Send(.Pause)) }
+            if j.state == .Queued { button(mut v, "top", "Move to top", .Send(.Top)) }
+            if j.state == .Paused || j.resumable { primary(mut v, "resume", "Resume", .Resume) }
+            if j.state is .Failed | .Interrupted | .NeedsSource | .Paused || j.unverified() {
+                button(mut v, "retry", "Start over", .Send(.StartOver(m.input.clone())))
+            }
+            if j.live() || j.state is .Interrupted | .NeedsSource || j.unverified() {
+                button(mut v, "cancel", "Cancel", .Send(.Cancel))
+            }
+            if j.state == .Conflict && j.proof != "" { button(mut v, "save", "Save as", .Send(.Rename(m.rename.clone()))) }
+            if j.partial() { button(mut v, "delete", "Delete partial data", .Delete(j.gid.clone())) }
+            if j.state == .Completed {
+                primary(mut v, "reveal", "Reveal file", .Reveal(j.path()))
+                button(mut v, "copy", "Copy path", .Copy(j.path()))
+            }
+        }
+        if j.live() {
+            v.row("rate", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("label", "File limit in KiB/s", st.muted)
+                v.field("value", "File speed", m.item_speed, ui.FieldSpec { style: st.field, w: .Fixed(96.0) }, |move s| .ItemSpeed(move s))
+                button(mut v, "apply", "Apply limit", .ApplySpeed)
+            }
+        }
+    }
+}
+
+fn queue(m: Model, st: Styles, mut v: ui.View<Msg>) {
+    v.row("filters", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.field("search", "Search filenames", m.query, ui.FieldSpec { style: st.field }, |move s| .Search(move s))
+        for filter in [Filter.All, .Active, .Paused, .Finished] {
+            let name = match filter { .All => "All", .Active => "Active", .Paused => "Paused jobs", .Finished => "Finished" }
+            if filter == m.filter { primary(mut v, name, name, .FilterBy(filter)) }
+            else { button(mut v, name, name, .FilterBy(filter)) }
+        }
+    }
+    let shown = m.matches()
+    if shown.len() == 0 {
+        v.col("empty", ui.Box { style: st.panel, gap: 8.0 }) { mut v =>
+            if m.data.rows.len() == 0 {
+                v.text("title", "Your queue is empty", st.heading)
+                v.text("hint", "Add links to review filenames and choose where to save your downloads.", st.muted)
+            } else { v.label("No matching downloads") }
+        }
+    } else {
+        let first = if m.first < shown.len() { m.first } else { 0u64 }
+        let end = if first + 5 < shown.len() { first + 5 } else { shown.len() }
+        let at = ui.ListAt { first, end, anchor: first, top: 0.0, sticky: .None, count: shown.len() }
+        v.list("jobs", ui.Box { h: .Fixed((end-first).to_f32()*40.0) }, at) { mut v =>
+            for k in first..end {
+                let row = m.data.rows[shown[k]].clone()
+                v.row_ix(row.id, ui.Box { h: .Fixed(40.0), align: .Center, gap: 14.0 }) { mut v =>
+                    let label = short(row.name, 32)
+                    if row.id == m.selected { primary(mut v, "select", label, .Select(row.id)) }
+                    else { button(mut v, "select", label, .Select(row.id)) }
+                    v.text("status", status(row.state), st.muted)
+                    v.space()
+                    v.label(metrics(row))
+                }
+            }
+        }
+        if shown.len() > 5 {
+            v.row("pages", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                button(mut v, "prev", "Previous", .PageBy(false))
+                v.label("${first+1}–${end} of ${shown.len()}")
+                button(mut v, "next", "Next", .PageBy(true))
+            }
+        }
+        if m.current() is .Some(j) { details(m, j, st, mut v) }
+    }
+    if m.data.rows.len() != 0 { button(mut v, "clear", "Clear finished history", .Send(.Clear)) }
+    for i in 0..m.data.partials.len() {
+        let old = m.data.partials[i].clone()
+        v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.label("Retained partial · ${old.name}")
+            button(mut v, "delete", "Delete partial data", .Delete(old.gid.clone()))
+        }
+    }
+}
+
+fn settings(m: Model, st: Styles, mut v: ui.View<Msg>) {
+    v.col("limits", ui.Box { style: st.panel, gap: 12.0 }) { mut v =>
+        v.text("heading", "Transfer settings", st.heading)
+        v.label("Simultaneous downloads · 1 to 10")
+        v.field("jobs", "Simultaneous downloads", m.jobs, ui.FieldSpec { style: st.field }, |move s| .Jobs(move s))
+        v.label("Total bandwidth in KiB/s · 0 for unlimited")
+        v.field("speed", "Bandwidth limit", m.speed, ui.FieldSpec { style: st.field }, |move s| .Speed(move s))
+        v.text("policy", "One connection per file. Files are never split across servers.", st.muted)
+        v.toggle("motion", "Reduce motion", m.reduced, |b| .Motion(b))
+        primary(mut v, "save", "Save settings", .Save)
+    }
+}
+
+fn draw(_win: Window, m: Model, mut v: ui.View<Msg>) {
+    let st = styles(mut v)
+    let mac = std.os.target() is .MacOs
+    let mods = ui.Mods { cmd: mac, ctrl: !mac }
+    v.scroll("root", ui.Box { h: .Fill, gap: 15.0, style: st.root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        v.key(.Char('n'), mods, .Show(.Add))
+        v.key(.Char(','), mods, .Show(.Settings))
+        v.key(.Char('w'), mods, .Close)
+        v.key(.Char('q'), mods, .Close)
+        v.key(.PageDown, ui.Mods {}, .PageBy(true))
+        v.key(.PageUp, ui.Mods {}, .PageBy(false))
+        v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("title", "Downfyn", st.title)
+            v.text("status", m.data.status, st.muted)
+            v.space()
+            button(mut v, "queue", "Queue", .Show(.Queue))
+            button(mut v, "settings", "Settings", .Show(.Settings))
+            primary(mut v, "add", "Add links", .Show(.Add))
+        }
+        if m.message != "" { v.text("message", m.message, st.muted) }
+        if m.data.status == "Offline" { button(mut v, "retry", "Reconnect", .Send(.Reconnect)) }
+        match m.page {
+            .Queue => queue(m, st, mut v)
+            .Add | .Review => add(m, st, mut v)
+            .Settings => settings(m, st, mut v)
+            .Quit => {
+                v.text("heading", "Quit and stop transfers?", st.heading)
+                v.label("Downloads will stay paused until you choose what to do on restart.")
+                primary(mut v, "stay", "Keep downloading", .Back)
+                button(mut v, "exit", "Quit Downfyn", .Exit)
+            }
+            .Resume => {
+                v.text("heading", "Resume this download?", st.heading)
+                v.label("The original file may have changed without changing size. Resuming can mix two versions.")
+                primary(mut v, "confirm", "Resume transfer", .Send(.Resume))
+                button(mut v, "fresh", "Start over", .Send(.StartOver("")))
+                button(mut v, "stay", "Stay paused", .Back)
+            }
+            .Delete => {
+                v.text("heading", "Permanently delete this partial download?", st.heading)
+                v.label("Only the staged bytes and their checkpoint will be removed.")
+                button(mut v, "keep", "Keep partial", .Back)
+                button(mut v, "confirm", "Confirm deletion", .Send(.Delete(m.deleting.clone())))
+            }
+        }
+    }
+}

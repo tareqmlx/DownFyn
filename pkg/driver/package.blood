@@ -1,0 +1,11 @@
+Package {
+    name: "driver"
+    entry: "driver.main"
+    caps: [.Scheduler, .Clock, .Stdio, .Env, .Process, .Fs]
+    deps: [
+        Dep { name: "transfer", allow_ffi: true, caps: [.Process, .Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "domain" }
+        Dep { name: "ports" }
+        Dep { name: "contract" }
+    ]
+}

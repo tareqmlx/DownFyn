@@ -1,0 +1,17 @@
+Package {
+    name: "manager"
+    entry: "manager.main"
+    ffi: Ffi {
+        symbols: ["df_menu"]
+        macos: Link { c_sources: ["menu.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+    caps: [.Scheduler, .Clock, .Stdio, .Env, .Process, .Fs]
+    deps: [
+        Dep { name: "transfer", allow_ffi: true, caps: [.Process, .Env, .Fs, .Clock, .Stdio] }
+        Dep { name: "domain" }
+        Dep { name: "ui", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, caps: [], allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, caps: [], allow_ffi: true }
+    ]
+}

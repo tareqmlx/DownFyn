@@ -3,7 +3,7 @@
     "version": "0.0.25",
     "commit": "427981f4d5a53da52eaa1f70b75170bd23c2de46",
     "packages": "package.lock",
-    "lock_sha256": "991650befae985176a4e7f46271dfb6c3272b507e9152781c19fb23c0cb780b9",
+    "lock_sha256": "480bd11a89b93c0ad6cf42f2ebbbfd1662d3e4f0ce0bf07843e6214ca4087c3d",
     "archives": {
       "macos-arm64": "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566",
       "windows-x86_64": "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914",
@@ -15,7 +15,7 @@
     "windows-x86_64": {"sdk": "Windows SDK 10.0.26100.0", "compiler": "LLVM 20.1.8, MSVC 14.44, UCRT64 GCC 15.2.0 for helper", "graphics": "Direct3D 12", "runtime": "Windows 11"},
     "linux-x86_64": {"sdk": "Ubuntu 24.04, glibc 2.39", "compiler": "Clang 19.1.7, GCC 13.3.0 for helper", "graphics": "wgpu-native v29.0.1.1 / Vulkan", "runtime": "Ubuntu 24.04"}
   },
-  "patch": "0b6b04da1407c6f7dc9e2cefe82961127b949a98628b4842c3bcb6431ba824b8",
+  "patch": "236ae0f78b4809c0bc2a4fb9ff4957c58ebf3c50ec90b17278f2cee7dfee7980",
   "downloads": {
     "aria2.tar.xz": {
       "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz",

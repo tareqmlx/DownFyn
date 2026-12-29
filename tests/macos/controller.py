@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 import time
+from manager import Manager
+from upgrade import Upgrade
 
 root = Path(".local/Downfyn Proof 測試")
 selected = sys.argv[-1].split("/")[-1]
@@ -41,8 +43,10 @@ def pending_close():
 
 
 stage_checklist()
+upgrade = Upgrade() if selected in ("WindowTests", "testInstalledUpgrade") else None
 with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as runner:
     proof = None
+    manager = None
     close_checked = False
     resize = None
     try:
@@ -50,7 +54,11 @@ with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.ST
             print(line, end="", flush=True)
             if "Test Case" not in line or "started" not in line:
                 continue
-            if "testCloseWhilePending" in line and not close_checked:
+            if "testInstalledUpgrade" in line and upgrade:
+                upgrade.start()
+            elif "testManager" in line and manager is None:
+                manager = Manager()
+            elif "testCloseWhilePending" in line and not close_checked:
                 pending_close()
                 close_checked = True
             elif "testDownload" in line and proof is None:
@@ -60,12 +68,21 @@ with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.ST
                 # the live helper run and its temporary test profile.
                 program = root / "Downfyn.app/Contents/MacOS/Downfyn"
                 resize = subprocess.Popen([program], stdin=subprocess.DEVNULL)
+        if upgrade and upgrade.check:
+            upgrade.check.result()
+        if not runner.wait() and manager:
+            manager.verify()
         if (runner.wait()
+                or (selected in ("WindowTests", "testManager") and manager is None)
                 or (selected in ("WindowTests", "testCloseWhilePending") and not close_checked)
                 or (selected in ("WindowTests", "testResizeAndScroll") and (resize is None or resize.wait(timeout=6)))
                 or (selected in ("WindowTests", "testDownload") and (proof is None or proof.wait(timeout=12)))):
             raise SystemExit("Window automation failed")
     finally:
+        if upgrade:
+            upgrade.close()
+        if manager:
+            manager.close()
         if resize and resize.poll() is None:
             resize.kill()
             resize.wait(timeout=6)

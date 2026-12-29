@@ -1,6 +1,6 @@
 --- a/src/Request.cc
 +++ b/src/Request.cc
-@@ -143,6 +143,15 @@
+@@ -143,6 +143,17 @@
        redirectedUri = uri::joinUri(currentUri_, uri);
      }
    }
@@ -8,6 +8,8 @@
 +  // or scheduling a connection. Check the *current* scheme on every hop.
 +  uri::UriStruct target;
 +  if (!uri::parse(target, redirectedUri) ||
++      // Internal builds are restricted to local fixtures, including redirects.
++      target.host != "127.0.0.1" ||
 +      (target.protocol != "http" && target.protocol != "https") ||
 +      (getProtocol() == "https" && target.protocol != "https") ||
 +      !target.username.empty() || target.hasPassword) {

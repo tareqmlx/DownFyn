@@ -1,0 +1,339 @@
+namespace manager
+
+extern service Menu {
+    @target(os = "macos")
+    fn action() -> i32 = "df_menu"
+}
+
+@derive(Copy, Eq) enum Window { Main }
+@derive(Copy, Eq) enum Page { Queue, Add, Review, Settings, Resume, Delete, Quit }
+@derive(Copy, Eq) enum Filter { All, Active, Paused, Finished }
+enum Msg {
+    Tick, Show(Page), Exit, Close, Back, PageBy(bool), Select(u64), FilterBy(Filter),
+    Link(u64, str), Filename(u64, str), Remember(u64, bool), Append, Drop(u64),
+    Paste, Pick, Folder(str), Search(str), Replacement(str), Rename(str),
+    Copy(str), Reveal(str), Delete(str), Resume, Submit(bool), Send(transfer.Op),
+    Jobs(str), Speed(str), ItemSpeed(str), Save, ApplySpeed, Motion(bool)
+}
+
+struct Model {
+    data: transfer.Update = transfer.Update {}
+    page: Page = .Queue
+    drafts: Vec<transfer.Draft> = []
+    folder: str = ""
+    selected: u64 = 0
+    filter: Filter = .All
+    query: str = ""
+    first: u64 = 0
+    input: str = ""
+    rename: str = ""
+    jobs: str = "2"
+    speed: str = "0"
+    item_speed: str = "0"
+    deleting: str = ""
+    message: str = ""
+    pending: bool = false
+    submitting: bool = false
+    paste: bool = false
+    copy: str = ""
+    reveal: str = ""
+    pick: bool = false
+    reduced: bool = true
+    announce: str = ""
+    scroll: f32 = 0.0
+}
+
+fn shell(m: Model, mut sh: ui.app.Shell<Window, Msg>) {
+    let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 840.0, h: 680.0 }, close: .Ask, min: .Some(ui.app.Size { w: 720.0, h: 450.0 }) } }
+    spec.motion = if m.reduced { .Instant } else { .Full }
+    spec.capacity = 1024
+    sh.window_with(.Main, "Downfyn", spec)
+    sh.on_close(.Close)
+    sh.on_quit(.Close)
+    sh.every("events", std.time.millis(125), .Tick)
+}
+
+fn Model.matches(m: Model) -> Vec<u64> {
+    let indexes = Vec.new<u64>()
+    let needle = std.text.lower(m.query)
+    for i in 0..m.data.rows.len() {
+        let row = m.data.rows[i].clone()
+        if needle != "" && !std.text.lower(row.name).contains(needle) { continue }
+        let keep = match m.filter {
+            .All => true
+            .Active => row.state is .Running | .Queued | .Submitting
+            .Paused => row.state is .Paused | .NeedsSource | .Interrupted
+            .Finished => row.finished()
+        }
+        if keep { indexes.push(i) }
+    }
+    move indexes
+}
+
+fn Model.current(m: Model) -> Option<transfer.Record> {
+    for row in m.data.rows { if row.id == m.selected { return .Some(row.clone()) } }
+    .None
+}
+
+fn Model.draft(mut m: Model, url: str) {
+    let index = m.data.rows.len() + m.drafts.len() + 1
+    m.drafts.push(transfer.Draft { url: url.clone(), name: "download-${index}.bin" })
+}
+
+fn Model.import_links(mut m: Model, text: str) {
+    let lines = std.text.split(text, "\n")
+    if lines.len() > 65 || text.len() > 524288 { m.message = "Paste up to 64 links."; return }
+    let rows = Vec.new<str>()
+    for line in lines {
+        let trimmed = std.text.trim(line)
+        if trimmed != "" { rows.push(move trimmed) }
+    }
+    if rows.len() == 0 { return }
+    let replace = m.drafts.len() == 1 && m.drafts[0].url == ""
+    if rows.len() + m.drafts.len() > (if replace { 65u64 } else { 64u64 }) {
+        m.message = "Paste up to 64 links."
+        return
+    }
+    if replace { m.drafts.clear() }
+    for line in rows { m.draft(line) }
+}
+
+fn Model.problem(m: Model, i: u64) -> str {
+    let d = m.drafts[i].clone()
+    if !domain.fixture(d.url) { return "Use a 127.0.0.1 HTTP(S) link without credentials." }
+    if !domain.safe_name(d.name) { return "Choose a safe filename." }
+    for k in 0..i {
+        if d.url == m.drafts[k].url { return "Duplicate link" }
+        if std.text.lower(d.name) == std.text.lower(m.drafts[k].name) { return "Duplicate filename" }
+    }
+    ""
+}
+
+fn Model.send(mut m: Model, move op: transfer.Op, requests: std.sync.Channel<transfer.Request>) {
+    if m.pending || (m.data.status != "Ready" && !(op is .Reconnect)) {
+        m.message = "Wait for the engine and try again."
+        return
+    }
+    let gid = match m.current() { .Some(row) => row.gid.clone(), .None => "" }
+    let add = op is .Add(_, _, _)
+    let req = transfer.Request { id: m.selected, gid, op: move op }
+    if requests.try_send(move req) is .Ok(_) {
+        m.pending = true
+        m.submitting = add
+        m.message = "Working…"
+    } else { m.message = "Queue busy. Your input is here. Try again." }
+}
+
+fn receive(mut m: Model, move data: transfer.Update) {
+    if data.notice != m.data.notice && !m.pending {
+        m.message = data.notice.clone()
+        m.announce = data.notice.clone()
+    }
+    if m.data.status == "Starting" && data.status == "Ready" {
+        if data.folder != "" { m.folder = data.folder.clone() }
+        m.reduced = data.limits.reduced ?? true
+        m.jobs = "${data.limits.jobs}"
+        m.speed = "${data.limits.speed}"
+    }
+    if data.acknowledged || data.status == "Offline" {
+        m.pending = false
+        m.message = data.notice.clone()
+        if data.accepted {
+            if m.submitting && data.rows.len() != 0 {
+                m.selected = data.rows[data.rows.len()-1].id
+                m.drafts.clear()
+                m.filter = .All
+                m.query = ""
+                m.first = ((data.rows.len()-1) / 5) * 5
+            }
+            m.input = ""
+            m.rename = ""
+            if m.page != .Quit { m.page = .Queue }
+        }
+        m.submitting = false
+    }
+    m.data = move data
+    let shown = m.matches()
+    if m.first >= shown.len() { m.first = 0 }
+    if shown.len() != 0 {
+        let selected = for index in shown { if m.data.rows[index].id == m.selected { break true } } else { false }
+        if !selected { m.selected = m.data.rows[shown[m.first]].id }
+    } else { m.selected = 0 }
+}
+
+fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>, requests: std.sync.Channel<transfer.Request>, events: std.sync.Channel<transfer.Update>) {
+    match move msg {
+        .Tick => {
+            while events.try_recv() is .Ok(e) { receive(mut m, move e) }
+        }
+        .Exit => cmds.quit()
+        .Close => {
+            let busy = m.pending
+            for j in m.data.rows { if j.live() { busy = true } }
+            if busy { m.page = .Quit } else { cmds.quit() }
+        }
+        .Back => {
+            if m.page == .Review { m.page = .Add }
+            else if m.page != .Queue { m.page = .Queue }
+            else { m.query = ""; m.filter = .All; m.first = 0 }
+        }
+        .Show(p) => {
+            if p == .Add && m.drafts.len() == 0 { m.draft("") }
+            if p == .Review {
+                if m.drafts.len() == 0 || !domain.safe_folder(m.folder) { m.message = "Choose a destination."; return }
+                for i in 0..m.drafts.len() {
+                    let issue = m.problem(i)
+                    if issue != "" { m.message = "Link ${i+1} · ${issue}"; return }
+                }
+            }
+            m.page = p
+            m.message = ""
+        }
+        .Select(id) => {
+            m.selected = id
+            m.input = ""
+            m.rename = ""
+            if m.current() is .Some(j) { m.item_speed = "${j.limit}" }
+        }
+        .FilterBy(f) => { m.filter = f; m.first = 0; m.selected = 0 }
+        .Search(s) => { m.query = move s; m.first = 0; m.selected = 0 }
+        .PageBy(next) => {
+            let count = m.matches().len()
+            if m.page != .Queue || count <= 5 {
+                m.scroll = if next { 1.0 } else { -1.0 }
+                return
+            }
+            if next && m.first + 5 < count { m.first += 5 }
+            if !next && m.first >= 5 { m.first -= 5 }
+            if count > m.first { m.selected = m.data.rows[m.matches()[m.first]].id }
+        }
+        .Folder(s) => m.folder = move s
+        .Link(i, s) if i < m.drafts.len() => m.drafts[i].url = move s
+        .Filename(i, s) if i < m.drafts.len() => m.drafts[i].name = move s
+        .Remember(i, b) if i < m.drafts.len() => m.drafts[i].remember = b
+        .Drop(i) if m.drafts.len() > 1 => { let _ = m.drafts.try_remove(i) }
+        .Append if m.drafts.len() < 64 => m.draft("")
+        .Paste => m.paste = true
+        .Pick => m.pick = true
+        .Copy(path) => m.copy = move path
+        .Reveal(path) => m.reveal = move path
+        .Delete(gid) => { m.deleting = move gid; m.page = .Delete }
+        .Resume => m.page = .Resume
+        .Replacement(s) => m.input = move s
+        .Rename(s) => m.rename = move s
+        .Jobs(s) => m.jobs = move s
+        .Speed(s) => m.speed = move s
+        .ItemSpeed(s) => m.item_speed = move s
+        .Motion(v) => m.reduced = v
+        .Save => {
+            let jobs = std.num.parse_u64(m.jobs) ?? 0
+            let speed = std.num.parse_u64(m.speed) ?? 1048577
+            if jobs < 1 || jobs > 10 || speed > 1048576 { m.message = "Check job and speed limits."; return }
+            let limits = transfer.Limits { jobs, speed, reduced: .Some(m.reduced) }
+            m.send(.Limits(limits), requests)
+        }
+        .ApplySpeed => {
+            let speed = std.num.parse_u64(m.item_speed) ?? 1048577
+            m.send(.Speed(speed), requests)
+        }
+        .Submit(paused) => {
+            let op = transfer.Op.Add(m.drafts.clone(), m.folder.clone(), paused)
+            m.send(move op, requests)
+        }
+        .Send(op) => m.send(move op, requests)
+        _ => {}
+    }
+}
+
+fn desktop(mut m: Model, window: ui.Window) needs { ui.WindowHost, ui.desktop.Host, transfer.Portal } {
+    if std.os.target() is .Linux {
+        if m.pick {
+            m.pick = false
+            let out = Vec.filled<u8>(4096, 0)
+            let len = transfer.Portal.pick(mut out.view_of_mut())
+            if len > 0 {
+                out.truncate(len.to_u64())
+                m.folder = out.to_str() ?? ""
+            } else { m.message = "No folder selected. Enter a local folder path." }
+        }
+        if m.reveal != "" {
+            if transfer.Portal.reveal(std.bytes.of_str(m.reveal).view_of()) == 0 { m.message = "File manager unavailable. Use Copy path." }
+            m.reveal = ""
+        }
+    }
+    if m.pick {
+        m.pick = false
+        let opts = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, prompt: .Some("Choose folder") }
+        let picked = ui.desktop.open_files(opts) ?? { m.message = "Picker unavailable. Enter a local folder path."; return }
+        if picked is .Some(paths) && paths.len() == 1 { m.folder = paths[0].clone() }
+    }
+    if m.reveal != "" {
+        ui.desktop.reveal_file(m.reveal) ?? { m.message = "File manager unavailable. Use Copy path." }
+        m.reveal = ""
+    }
+    if m.copy != "" {
+        m.message = if window.clipboard_write(m.copy) { "Path copied" } else { "Clipboard unavailable" }
+        m.copy = ""
+    }
+    if m.paste {
+        m.paste = false
+        if window.clipboard_read() is .Some(text) { m.import_links(text) }
+    }
+    if m.announce != "" {
+        let _ = window.a11y_announce(m.announce, true)
+        m.announce = ""
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let home = std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+    let m = Model { folder: if std.os.target() is .Windows { "${home}\\Downloads" } else { "${home}/Downloads" } }
+    let requests = std.sync.Channel.new<transfer.Request>(4)
+    defer std.sync.Channel.release(move requests)
+    let events = std.sync.Channel.new<transfer.Update>(4)
+    defer std.sync.Channel.release(move events)
+    provide { std.tasks.PoolTasks, transfer.Native, Menu, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, transfer.Portal } {
+        scope {
+            let task = fork { transfer.worker(requests, events) }
+            let runner = ui.app.Runner.open<Window, Msg>()
+            runner.set_quit_policy(.Ask)
+            while runner.next(mut m, shell, draw, { mut state, move msg, mut cmds =>
+                update(mut state, move msg, mut cmds, requests, events)
+            }) {
+                if std.os.target() is .MacOs {
+                    let action = Menu.action()
+                    if action != 0 {
+                        if action == 1 && m.drafts.len() == 0 { m.draft("") }
+                        m.page = match action { 1 => .Add, 2 => .Queue, _ => .Settings }
+                        runner.invalidate(.Main)
+                    }
+                }
+                if (m.scroll != 0.0 || m.pick || m.paste || m.copy != "" || m.reveal != "" || m.announce != "") &&
+                    runner.find_slot(.Main) is .Some(i) {
+                    let leased = runner.take_slot(i)
+                    if move leased is .Some(slot) {
+                        if m.scroll != 0.0 {
+                            let size = slot.session.scene.vp()
+                            let dy = m.scroll * size.h * 0.8
+                            m.scroll = 0.0
+                            slot.session.scene.input_with(mut m, .Wheel { x: size.w/2.0, y: size.h/2.0, dy },
+                                { state, mut view => draw(.Main, state, mut view) },
+                                { mut _state, move _msg, move cmds => move cmds })
+                        }
+                        desktop(mut m, slot.sh)
+                        runner.restore_slot(i, move slot)
+                        runner.invalidate(.Main)
+                    }
+                }
+            }
+            requests.close()
+            runner.close()
+            while !events.is_closed() {
+                let _ = events.try_recv()
+                ui.WindowHost.wait(20)
+            }
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+    0
+}

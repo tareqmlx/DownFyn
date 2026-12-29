@@ -1,0 +1,73 @@
+namespace transfer
+
+test "the transport binds string ids and decodes structured HTTP error bodies" {
+    let valid = "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"result\":\"OK\"}"
+    assert envelope(valid, "7", true)?.as_str() == .Some("OK")
+    assert (envelope(valid, "8", true) ?? .Null).is_null()
+    assert (envelope(valid, "7", false) ?? .Null).is_null()
+    let error = "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"error\":{\"code\":1,\"message\":\"Unauthorized\"}}"
+    let denied = try { let _ = envelope(error, "7", false)?; false } catch { e => e == .Unauthorized }
+    assert denied
+    for raw in ["{", "[]", "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":true}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"result\":1,\"error\":{\"code\":1}}"] {
+        assert (envelope(raw, "7", true) ?? .Null).is_null()
+    }
+}
+
+test "status uses 64 bit counters, rejects overflow, and distinguishes unknown from zero" {
+    let raw = "{\"gid\":\"00000000000000ab\",\"status\":\"active\",\"completedLength\":\"4294967297\",\"downloadSpeed\":\"0\",\"totalLength\":\"0\"}"
+    let s = decode(std.json.Value.parse(raw)?)?
+    assert s.snap.total is .None && s.snap.bytes == 4294967297
+    let zero = "{\"gid\":\"00000000000000ab\",\"status\":\"complete\",\"completedLength\":\"0\",\"downloadSpeed\":\"0\",\"totalLength\":\"0\"}"
+    assert decode(std.json.Value.parse(zero)?)?.snap.total == .Some(0)
+    for bad in ["18446744073709551616", "-1", "1x", " 3", ""] {
+        let v = std.json.Value.parse("{\"n\":\"${bad}\"}")?
+        assert (number(v, "n") ?? 17) == 17
+    }
+}
+
+test "queue serialization excludes per-process sources and preserves stable identities" {
+    let j = Record { id: 1, gid: "00000000000000ab", name: "file", label: "HTTPS download", folder: "/folder" }
+    let q = Queue { book: Book { jobs: [j.clone()] }, sources: [Source { id: 1, url: "sensitive-path" }] }
+    let raw = std.json.encode(q.book)
+    assert !raw.contains("sensitive-path")
+    let restored = std.json.decode<Book>(raw)?
+    assert restored.jobs[0].original == "" && q.url(j) == "sensitive-path"
+}
+
+test "migration retains a transactionally consistent backup and rolls back interruption" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, version INTEGER, payload TEXT); INSERT INTO queue VALUES(1,1,'original')")?
+        upgrade()?
+        assert sql.scalar<i64>("SELECT version FROM queue WHERE id=1", [])? == 2
+        assert sql.scalar<str>("SELECT payload FROM upgrade_backup", [])? == "original"
+    }
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, version INTEGER CHECK(version=1), payload TEXT); INSERT INTO queue VALUES(1,1,'original')")?
+        let interrupted = try { upgrade()?; false } catch { err => err is .Constraint }
+        assert interrupted
+        assert sql.scalar<i64>("SELECT version FROM queue WHERE id=1", [])? == 1
+        assert sql.scalar<str>("SELECT payload FROM queue WHERE id=1", [])? == "original"
+        assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name='upgrade_backup'", [])? == 0
+    }
+}
+
+test "baseline settings decode when no motion preference was recorded" {
+    let old = std.json.decode<Limits>("{\"jobs\":3,\"speed\":0}")?
+    assert old.jobs == 3 && old.reduced is .None
+}
+
+test "failed inspection leaves a cancellable conflict without publication or deletion rights" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Native } {
+        sql.exec_script("CREATE TABLE queue (id INTEGER PRIMARY KEY, payload TEXT); INSERT INTO queue VALUES(1,'')")?
+        let j = Record { id: 1, gid: "00000000000000ab", name: "test.bin", label: "HTTPS", folder: "invalid" }
+        let q = Queue { book: Book { jobs: [j.clone()] } }
+        q.book.publish(0, mut j)?
+        assert j.unverified() && !j.partial()
+        let r = Rpc { port: 0, token: "" }
+        assert q.handle(mut r, Request { id: j.id, gid: j.gid.clone(), op: .Cancel })?
+        assert q.book.jobs[0].state == .Cancelled && !q.book.jobs[0].partial()
+        q.book.prune(true)
+        assert q.book.jobs.len() == 0 && q.book.archives.len() == 0
+    }
+}

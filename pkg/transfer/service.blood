@@ -1,0 +1,120 @@
+namespace transfer
+
+pub shareable extern service Native {
+    fn host(op: i32, input: [u8], size: u64, mut out: [u8]) -> i32 = "df_host"
+    fn post(pid: u32, port: u32, body: [u8], mut out: [u8]) -> i32 = "df_post"
+}
+
+fn host(op: i32, input: str, size: u64) -> str needs { Native } {
+    let out = Vec.filled<u8>(4096, 0)
+    let n = Native.host(op, std.bytes.of_str(input).view_of(), size, mut out.view_of_mut())
+    if n <= 0 { return "" }
+    out.truncate(n.to_u64())
+    out.to_str() ?? ""
+}
+
+fn now() -> u64 needs { Native } { std.num.parse_u64(host(6, "", 0)) ?? 0 }
+
+fn random_gid() -> str needs { Native } {
+    let raw = std.bytes.of_str(host(2, "", 0))
+    if raw.len() != 64 { return "" }
+    std.bytes.to_str(raw.view_range(0, 16)) ?? ""
+}
+
+fn join(folder: str, leaf: str) -> str {
+    if std.os.target() is .Windows { "${folder}\\${leaf}" } else { "${folder}/${leaf}" }
+}
+
+struct Rpc {
+    pid: u32 = 0
+    port: u32
+    token: str
+    serial: u64 = 0
+    session: str = ""
+}
+
+fn field(v: std.json.Value, key: str) -> str {
+    let val = v.get(key) ?? return ""
+    val.as_str() ?? ""
+}
+
+fn envelope(raw: str, id: str, success: bool) -> std.json.Value fails { domain.Failure } {
+    let reply = std.json.Value.parse(raw) ?? fail domain.Failure.Protocol
+    if field(reply, "id") != id || field(reply, "jsonrpc") != "2.0" { fail domain.Failure.Protocol }
+    if reply.get_view("error") is .Some(error) {
+        let code = error.get("code") ?? fail domain.Failure.Protocol
+        if code.as_i64() is .None || reply.get_view("result") is .Some(_) { fail domain.Failure.Protocol }
+        if field(error, "message") == "Unauthorized" { fail domain.Failure.Unauthorized }
+        fail domain.Failure.InvalidState
+    }
+    if !success { fail domain.Failure.Protocol }
+    reply.get("result") ?? fail domain.Failure.Protocol
+}
+
+// Only typed operations below construct requests. No external option maps,
+// raw URLs, headers or methods cross this boundary without encoding.
+fn Rpc.call(mut r: Rpc, method: str, args: str) -> std.json.Value needs { Native } fails { domain.Failure } {
+    r.serial += 1
+    let id = "${r.serial}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":\"${id}\",\"method\":\"aria2.${method}\",\"params\":[\"token:${r.token}\"${args}]}"
+    if body.len() > 65536 { fail domain.Failure.InvalidInput }
+    let out = Vec.filled<u8>(73728, 0)
+    let n = Native.post(r.pid, r.port, std.bytes.of_str(body).view_of(), mut out.view_of_mut())
+    if n == 0 { fail domain.Failure.Offline }
+    out.truncate(if n < 0 { (-n).to_u64() } else { n.to_u64() })
+    let raw = out.to_str() ?? fail domain.Failure.Protocol
+    envelope(raw, id, n > 0)?
+}
+
+fn Rpc.identify(mut r: Rpc) -> bool needs { Native } {
+    let v = r.call("getVersion", "") ?? return false
+    let features = v.get("enabledFeatures") ?? return false
+    let info = r.call("getSessionInfo", "") ?? return false
+    let session = field(info, "sessionId")
+    if field(v, "version") != "1.37.0" || features.len() != 2 ||
+        !features.encode().contains("\"HTTPS\"") || !features.encode().contains("\"Message Digest\"") ||
+        session.len() != 40 || (r.session != "" && r.session != session) { return false }
+    for i in 0..session.len() {
+        let b = session.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    let stats = r.call("getGlobalStat", "") ?? return false
+    if field(stats, "numActive") == "" { return false }
+    r.session = move session
+    true
+}
+
+fn command(profile: str, bundle: str, r: Rpc) -> std.sys.Command needs { Native } fails { domain.Failure } {
+    let binary = if std.os.target() is .Windows { "aria2c.exe" } else { "aria2c" }
+    let cmd = std.sys.command(join(bundle, binary))
+    let ca = if std.os.target() is .MacOs && bundle.ends_with("/Contents/MacOS") {
+        join(bundle, "../Resources/roots.crt")
+    } else { join(bundle, "roots.crt") }
+    let parent = std.os.current_pid()
+    let conf = "enable-rpc=true\nrpc-listen-all=false\nrpc-allow-origin-all=false\ndisable-ipv6=true\n"
+    conf.push("rpc-listen-port=${r.port}\nrpc-secret=${r.token}\nrpc-max-request-size=64K\nstop-with-process=${parent}\n")
+    conf.push("no-netrc=true\ncheck-certificate=true\nca-certificate=${ca}\n")
+    conf.push("max-tries=1\nconnect-timeout=5\ntimeout=30\nallow-overwrite=false\nauto-file-renaming=false\n")
+    conf.push("file-allocation=none\nsplit=1\nmax-connection-per-server=1\nauto-save-interval=1\n")
+    conf.push("summary-interval=0\nenable-color=false\nconsole-log-level=error\nquiet=true\n")
+    if host(3, conf, 0) == "" { fail domain.Failure.Disk }
+    cmd.cwd = profile.clone()
+    let config = join(profile, "launch.conf")
+    cmd.args.push("--conf-path=${config}")
+    let env: Vec<str> = ["HOME=${profile}", "TMPDIR=${profile}", "TEMP=${profile}", "TMP=${profile}",
+        "USERPROFILE=${profile}", "LC_ALL=C"]
+    if std.os.target() is .Windows {
+        let path = host(9, "", 0)
+        env.push("SystemRoot=${path}")
+        env.push("WINDIR=${path}")
+    }
+    cmd.env = .Some(move env)
+    move cmd
+}
+
+pub extern service Portal {
+    @target(os = "linux")
+    fn pick(mut out: [u8]) -> i32 = "df_picker"
+    @target(os = "linux")
+    fn reveal(path: [u8]) -> i32 = "df_reveal"
+}

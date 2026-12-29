@@ -75,13 +75,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if path not in ("/file", "/slow", "/stall", "/unknown", "/empty",
+        if path not in ("/file", "/slow", "/stall", "/hold", "/unknown", "/empty",
                         "/no-range", "/interrupt", "/denied"):
             self.send_error(404)
             return
-        data = b"" if path == "/empty" else PAYLOAD
+        data = b"" if path == "/empty" else f.payload
         start, end = 0, len(data) - 1
-        ranged = header and path != "/no-range"
+        ranged = header and path != "/no-range" and f.ranges
         if ranged:
             match = re.fullmatch(r"bytes=(\d+)-(\d*)", header)
             if not match:
@@ -113,6 +113,9 @@ class Handler(BaseHTTPRequestHandler):
                     if not f.release.wait(25):
                         return
                     time.sleep(0.045)
+                if path == "/hold":
+                    if not f.hold.wait(25):
+                        return
                 if path == "/stall" and not f.release.wait(25):
                     return
             chunk = data[offset:min(offset + 16384, end + 1)]
@@ -125,16 +128,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Origins(ExitStack):
-    def __init__(self, directory: Path, openssl):
+    def __init__(self, directory: Path, openssl, *, https_only=False):
         super().__init__()
         self.log = []
+        self.ranges = True
+        self.payload = PAYLOAD
         self.release = threading.Event()
+        self.hold = threading.Event()
         key, self.ca = certificate(directory, openssl, "fixture")
         _, self.wrong = certificate(directory, openssl, "unrelated")
         with ExitStack() as cleanup:
-            self.http = self.start(cleanup, "http")
+            self.http = None if https_only else self.start(cleanup, "http")
             self.https = self.start(cleanup, "https", key)
-            self.redirects = {
+            self.redirects = {} if https_only else {
                 "/relative": "/file",
                 "/same": self.https + "/file",
                 "/upgrade": self.https + "/same",
@@ -145,6 +151,7 @@ class Origins(ExitStack):
             }
             self.callback(cleanup.pop_all().close)
             self.callback(self.release.set)
+            self.callback(self.hold.set)
 
     def start(self, cleanup, scheme, key=None):
         server = LoopbackServer(("127.0.0.1", 0), Handler)

@@ -1,0 +1,43 @@
+namespace domain
+
+pub fn safe_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 240 || name != std.text.trim(name) ||
+        name.ends_with(".") || name.starts_with(".") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 || b == 58 || b == 42 ||
+            b == 63 || b == 34 || b == 60 || b == 62 || b == 124 { return false }
+    }
+    for blocked in ["\u{202e}", "\u{202d}", "\u{202a}", "\u{202b}", "\u{202c}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        if name.contains(blocked) { return false }
+    }
+    let base = std.text.upper(std.text.trim(std.text.split(name, ".")[0]))
+    for device in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] {
+        if base == device { return false }
+    }
+    for suffix in ["0","1","2","3","4","5","6","7","8","9","¹","²","³"] {
+        if base == "COM${suffix}" || base == "LPT${suffix}" { return false }
+    }
+    true
+}
+
+pub fn safe_folder(path: str) -> bool {
+    if path.len() == 0 || path.len() > 3000 { return false }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return false }
+    }
+    true
+}
+
+// TLS-UPDATE remains open. Enforce the same numeric host at both the form
+// and the worker. Never hand aria2 a different spelling of a parsed host.
+pub fn fixture(url: str) -> bool {
+    if url.len() > 8192 || source(url, false) is .Err(_) { return false }
+    let parsed = std.url.parse(url) ?? return false
+    if parsed.host != "127.0.0.1" { return false }
+    let scheme = parsed.scheme
+    let authority = std.text.split(url, "/")[2]
+    if authority == "127.0.0.1" { return true }
+    let port = parsed.port ?? return false
+    authority == "127.0.0.1:${port}" && url.starts_with("${scheme}://")
+}
